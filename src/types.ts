@@ -28,6 +28,8 @@ export interface HugoPost {
   tiktokThumbnail?: string;
   rawTranscript?: string;
   savedFilePath?: string;
+  savedTranscriptPath?: string;
+  transcriptFileName?: string;
   readingTime?: string;
   wordCount?: number;
   ogImage?: string;
@@ -74,4 +76,17 @@ export interface HistoryItem {
   post: HugoPost;
   options: GenerationOptions;
 }
+
+export interface GeneratedFileEntry {
+  fileName: string;
+  relativePath: string;
+  path: string;
+  directory: string;
+  type: "markdown" | "transcript" | "og-image";
+  sizeBytes: number;
+  createdAt: string;
+  modifiedAt: string;
+  downloadUrl: string;
+}
+
 

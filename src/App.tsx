@@ -46,7 +46,7 @@ import {
   Image as ImageIcon
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { HugoPost, GenerationOptions, HistoryItem, UserSettingsProfile } from "./types";
+import { HugoPost, GenerationOptions, HistoryItem, UserSettingsProfile, GeneratedFileEntry } from "./types";
 import MarkdownPreview from "./components/MarkdownPreview";
 import MetadataEditor from "./components/MetadataEditor";
 import SeoAudit from "./components/SeoAudit";
@@ -215,6 +215,9 @@ export default function App() {
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [showAutomationModal, setShowAutomationModal] = useState(false);
   const [transcriptFilter, setTranscriptFilter] = useState("");
+  const [generatedFiles, setGeneratedFiles] = useState<GeneratedFileEntry[]>([]);
+  const [generatedFilesLoading, setGeneratedFilesLoading] = useState(false);
+  const [generatedFilesError, setGeneratedFilesError] = useState<string | null>(null);
 
   // Persistent user settings profile (localStorage)
   const [savedProfile, setSavedProfile] = useState<UserSettingsProfile | null>(null);
@@ -398,6 +401,25 @@ export default function App() {
     }
   }, []);
 
+  // Fetch persisted files in /app/generated
+  const fetchGeneratedFiles = useCallback(async () => {
+    setGeneratedFilesLoading(true);
+    setGeneratedFilesError(null);
+    try {
+      const res = await fetch("/api/generated-files");
+      const data = await res.json();
+      if (data.success && Array.isArray(data.files)) {
+        setGeneratedFiles(data.files);
+      } else {
+        setGeneratedFilesError(data.error || "Unable to list /app/generated files");
+      }
+    } catch (err: any) {
+      setGeneratedFilesError(err.message || "Failed to fetch /app/generated files");
+    } finally {
+      setGeneratedFilesLoading(false);
+    }
+  }, []);
+
   // Check Gemini and Groq status and initial model availability on mount
   useEffect(() => {
     fetch("/api/gemini/status")
@@ -460,7 +482,9 @@ export default function App() {
           hasServerKey: false
         });
       });
-  }, []);
+
+    fetchGeneratedFiles();
+  }, [fetchGeneratedFiles]);
 
   // Core scrape & generate executor
   const executeScrape = useCallback(async (targetUrl: string, currentOptions: GenerationOptions) => {
@@ -504,14 +528,15 @@ export default function App() {
         return updated;
       });
 
-      // Clear input URL
+      // Refresh /app/generated file list and clear input URL
+      fetchGeneratedFiles();
       setUrl("");
     } catch (err: any) {
       setError(err.message || "Failed to parse content. Please try another URL or switch scraper engine.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fetchGeneratedFiles]);
 
   // Load history & parse GET parameters on mount
   useEffect(() => {
@@ -791,6 +816,7 @@ export default function App() {
       const langLabel = targetLang === "french" ? "French 🇫🇷" : targetLang === "english" ? "English 🇬🇧" : "Bilingual 🌐 (FR & EN)";
       setTranslationSuccess(`Successfully translated article into ${langLabel}! Saved to volume.`);
       setTimeout(() => setTranslationSuccess(null), 6000);
+      fetchGeneratedFiles();
     } catch (err: any) {
       setTranslationError(err.message || "Failed to translate article. Please try again.");
     } finally {
@@ -891,6 +917,41 @@ export default function App() {
     const file = new Blob([editorFullFile], { type: "text/markdown;charset=utf-8" });
     element.href = URL.createObjectURL(file);
     element.download = `${activePost.suggestedSlug || "index"}.md`;
+    document.body.appendChild(element);
+    element.click();
+    document.body.removeChild(element);
+  };
+
+  const handleDownloadTranscriptFile = () => {
+    if (!activePost) return;
+    const cleanSlug = (activePost.suggestedSlug || "hugo-post")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "") || "hugo-post";
+    const fileName = activePost.transcriptFileName || `${cleanSlug}._ts`;
+
+    if (activePost.savedTranscriptPath) {
+      const element = document.createElement("a");
+      element.href = `/api/generated-files/download?file=${encodeURIComponent(fileName)}`;
+      element.download = fileName;
+      document.body.appendChild(element);
+      element.click();
+      document.body.removeChild(element);
+      return;
+    }
+
+    if (!activePost.rawTranscript) return;
+    const transcriptSection = formatFullTranscriptSection(activePost.rawTranscript, {
+      language: options.language,
+      youtubeVideoId: activePost.youtubeVideoId,
+    });
+    const tsHeader = `# ${activePost.title}\nSource: ${activePost.originalUrl}\n\n`;
+    const tsContent = `${tsHeader}${transcriptSection || activePost.rawTranscript}\n`;
+    const element = document.createElement("a");
+    const file = new Blob([tsContent], { type: "text/plain;charset=utf-8" });
+    element.href = URL.createObjectURL(file);
+    element.download = fileName;
     document.body.appendChild(element);
     element.click();
     document.body.removeChild(element);
@@ -2217,6 +2278,96 @@ export default function App() {
               />
             </div>
 
+            {/* Saved Files in /app/generated */}
+            <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FolderOpen size={15} className="text-indigo-600" />
+                  <h3 className="text-sm font-bold text-slate-800">Saved Files</h3>
+                  <span className="font-mono text-[10px] font-semibold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                    /app/generated
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    {generatedFiles.length} {generatedFiles.length === 1 ? "file" : "files"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => fetchGeneratedFiles()}
+                    disabled={generatedFilesLoading}
+                    className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600 transition-colors cursor-pointer disabled:opacity-50"
+                    title="Refresh /app/generated file list"
+                  >
+                    <RefreshCw size={12} className={generatedFilesLoading ? "animate-spin" : ""} />
+                  </button>
+                </div>
+              </div>
+
+              {generatedFilesError && (
+                <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                  {generatedFilesError}
+                </div>
+              )}
+
+              {generatedFiles.length === 0 ? (
+                <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/70 rounded-xl px-3 py-3 text-center">
+                  {generatedFilesLoading ? "Scanning /app/generated..." : "No scraped files saved in /app/generated yet."}
+                </p>
+              ) : (
+                <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                  {generatedFiles.map((file) => {
+                    const extBadge =
+                      file.type === "transcript"
+                        ? "._ts"
+                        : file.type === "og-image"
+                        ? ".svg"
+                        : ".md";
+                    const badgeClasses =
+                      file.type === "transcript"
+                        ? "bg-amber-50 text-amber-800 border-amber-200"
+                        : file.type === "og-image"
+                        ? "bg-purple-50 text-purple-800 border-purple-200"
+                        : "bg-blue-50 text-blue-800 border-blue-200";
+                    const formattedSize =
+                      file.sizeBytes < 1024
+                        ? `${file.sizeBytes} B`
+                        : `${(file.sizeBytes / 1024).toFixed(1)} KB`;
+
+                    return (
+                      <div
+                        key={file.relativePath}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-slate-200/80 bg-slate-50/70 hover:bg-slate-100/70 transition-colors"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${badgeClasses}`}>
+                            {extBadge}
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-xs font-mono font-semibold text-slate-800 truncate" title={file.path}>
+                              {file.relativePath}
+                            </p>
+                            <p className="text-[10px] text-slate-500">
+                              {formattedSize} • {new Date(file.modifiedAt).toLocaleString()}
+                            </p>
+                          </div>
+                        </div>
+                        <a
+                          href={file.downloadUrl}
+                          download={file.fileName}
+                          className="px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-50 text-indigo-700 border border-slate-200 hover:border-indigo-200 text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
+                          title={`Download ${file.relativePath} from /app/generated`}
+                        >
+                          <Download size={12} />
+                          <span>Download</span>
+                        </a>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
           </div>
 
           {/* Right Column: Hugo Workspace & Dynamic Editor */}
@@ -2283,9 +2434,26 @@ export default function App() {
                             </span>
                           )}
                           {activePost.savedFilePath && (
-                            <span className="text-[10px] font-mono text-blue-700 font-bold bg-blue-50 border border-blue-200/60 px-2 py-0.5 rounded flex items-center gap-1" title="Persisted to mounted Docker volume / local disk">
+                            <a
+                              href={`/api/generated-files/download?file=${encodeURIComponent(`${activePost.suggestedSlug || "hugo-post"}.md`)}`}
+                              download={`${activePost.suggestedSlug || "hugo-post"}.md`}
+                              className="text-[10px] font-mono text-blue-700 hover:text-blue-900 font-bold bg-blue-50 hover:bg-blue-100 border border-blue-200/60 px-2 py-0.5 rounded flex items-center gap-1 transition-colors"
+                              title="Download saved Markdown page from /app/generated"
+                            >
+                              <Download size={10} />
                               <span>💾 {activePost.savedFilePath}</span>
-                            </span>
+                            </a>
+                          )}
+                          {(activePost.savedTranscriptPath || activePost.transcriptFileName) && (
+                            <a
+                              href={`/api/generated-files/download?file=${encodeURIComponent(activePost.transcriptFileName || `${activePost.suggestedSlug || "hugo-post"}._ts`)}`}
+                              download={activePost.transcriptFileName || `${activePost.suggestedSlug || "hugo-post"}._ts`}
+                              className="text-[10px] font-mono text-amber-800 hover:text-amber-950 font-bold bg-amber-50 hover:bg-amber-100 border border-amber-200/80 px-2 py-0.5 rounded flex items-center gap-1 transition-colors"
+                              title="Download companion transcript (._ts) from /app/generated"
+                            >
+                              <Download size={10} />
+                              <span>📄 {activePost.savedTranscriptPath || `/app/generated/${activePost.transcriptFileName}`}</span>
+                            </a>
                           )}
                           <span className="text-[10px] font-mono text-indigo-700 font-bold bg-indigo-50 border border-indigo-200/60 px-2 py-0.5 rounded flex items-center gap-1">
                             <Clock size={11} className="text-indigo-600" />
@@ -2415,11 +2583,24 @@ export default function App() {
                         <button
                           type="button"
                           onClick={handleDownloadFile}
-                          className="p-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center justify-center shadow-sm active:scale-95 transition-all cursor-pointer"
-                          title="Download Markdown file"
+                          className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all cursor-pointer"
+                          title="Download Markdown file (.md)"
                         >
-                          <Download size={15} />
+                          <Download size={14} />
+                          <span className="font-mono text-[11px]">.md</span>
                         </button>
+
+                        {(activePost.savedTranscriptPath || activePost.rawTranscript) && (
+                          <button
+                            type="button"
+                            onClick={handleDownloadTranscriptFile}
+                            className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all cursor-pointer"
+                            title="Download companion full transcript file (._ts)"
+                          >
+                            <Download size={14} className="text-amber-700" />
+                            <span className="font-mono text-[11px]">._ts</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -2802,6 +2983,17 @@ export default function App() {
                                     <span>Ajouter au post</span>
                                   </button>
                                 )
+                              )}
+                              {(activePost.savedTranscriptPath || activePost.rawTranscript) && (
+                                <button
+                                  type="button"
+                                  onClick={handleDownloadTranscriptFile}
+                                  className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-semibold text-[11px] flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer"
+                                  title="Download transcript file (._ts)"
+                                >
+                                  <Download size={12} className="text-amber-700" />
+                                  <span>Download ._ts</span>
+                                </button>
                               )}
                               <button
                                 onClick={() => handleCopyText(activePost.rawTranscript || "", "transcript")}

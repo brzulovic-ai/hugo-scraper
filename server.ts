@@ -6,6 +6,13 @@ import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import { generateOgImageSvg, generateOgImagePath } from "./src/utils/ogImage";
 import { linkifyYouTubeTimestampsInMarkdown, formatFullTranscriptSection } from "./src/utils/youtube";
+import {
+  sanitizeSlugForFilename,
+  getMarkdownFileName,
+  getTranscriptFileName,
+  resolveConstrainedGeneratedPath,
+  GeneratedFileType,
+} from "./src/utils/generatedFiles";
 
 // Load environment variables
 dotenv.config();
@@ -1067,30 +1074,22 @@ async function generateWithLiteLLM(params: {
   );
 }
 
+function getGeneratedDirs(): string[] {
+  const targetDirs = new Set<string>();
+  targetDirs.add("/app/generated");
+  if (process.env.GENERATED_DIR) {
+    targetDirs.add(path.resolve(process.env.GENERATED_DIR));
+  }
+  targetDirs.add(path.resolve(process.cwd(), "generated"));
+  return Array.from(targetDirs);
+}
+
 // Helper to save Hugo markdown file to /app/generated and local generated directories
 export function saveHugoPostToFile(suggestedSlug: string, hugoFullFile: string): { paths: string[]; primaryPath: string } {
-  const cleanSlug = (suggestedSlug || "hugo-post")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "hugo-post";
-  const fileName = `${cleanSlug}.md`;
+  const fileName = getMarkdownFileName(suggestedSlug);
   const savedPaths: string[] = [];
 
-  const targetDirs = new Set<string>();
-
-  // 1. Explicit /app/generated directory (mounted volume or root app directory)
-  targetDirs.add("/app/generated");
-
-  // 2. Custom environment override if provided
-  if (process.env.GENERATED_DIR) {
-    targetDirs.add(process.env.GENERATED_DIR);
-  }
-
-  // 3. Current working directory /generated
-  targetDirs.add(path.join(process.cwd(), "generated"));
-
-  for (const dir of targetDirs) {
+  for (const dir of getGeneratedDirs()) {
     try {
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -1104,27 +1103,44 @@ export function saveHugoPostToFile(suggestedSlug: string, hugoFullFile: string):
     }
   }
 
-  const primaryPath = savedPaths.find((p) => p.startsWith("/app/generated")) || savedPaths[0] || `generated/${fileName}`;
+  const primaryPath = savedPaths.find((p) => p.startsWith("/app/generated")) || savedPaths[0] || `/app/generated/${fileName}`;
   return { paths: savedPaths, primaryPath };
+}
+
+// Helper to save full transcript file with ._ts extension next to the scraped Hugo markdown file
+export function saveTranscriptToFile(
+  suggestedSlug: string,
+  transcriptContent: string
+): { paths: string[]; primaryPath: string; fileName: string } {
+  const fileName = getTranscriptFileName(suggestedSlug);
+  const savedPaths: string[] = [];
+
+  for (const dir of getGeneratedDirs()) {
+    try {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const destPath = path.join(dir, fileName);
+      fs.writeFileSync(destPath, transcriptContent, "utf8");
+      savedPaths.push(destPath);
+      console.log(`[Storage] Successfully saved transcript file to: ${destPath}`);
+    } catch (fsErr: any) {
+      console.warn(`[Storage] Note: Could not write transcript to ${dir}: ${fsErr.message}`);
+    }
+  }
+
+  const primaryPath = savedPaths.find((p) => p.startsWith("/app/generated")) || savedPaths[0] || `/app/generated/${fileName}`;
+  return { paths: savedPaths, primaryPath, fileName };
 }
 
 // Helper to save OG Social Media Image SVG to /app/generated/images and local generated/images
 export function saveOgImageToFile(suggestedSlug: string, svgContent: string): { paths: string[]; relativePath: string } {
-  const cleanSlug = (suggestedSlug || "hugo-post")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "hugo-post";
+  const cleanSlug = sanitizeSlugForFilename(suggestedSlug);
   const fileName = `og-${cleanSlug}.svg`;
   const relativePath = `images/${fileName}`;
   const savedPaths: string[] = [];
 
-  const targetDirs = new Set<string>();
-  targetDirs.add("/app/generated/images");
-  if (process.env.GENERATED_DIR) {
-    targetDirs.add(path.join(process.env.GENERATED_DIR, "images"));
-  }
-  targetDirs.add(path.join(process.cwd(), "generated", "images"));
+  const targetDirs = getGeneratedDirs().map((dir) => path.join(dir, "images"));
 
   for (const dir of targetDirs) {
     try {
@@ -1729,6 +1745,21 @@ originalUrl: "${scrapedData.url}"
   // Save Hugo markdown file to /app/generated and local volumes
   const { paths, primaryPath } = saveHugoPostToFile(suggestedSlug, hugoFullFile);
 
+  // Save companion transcript ._ts file next to the scraped page when full transcript is checked
+  let savedTranscriptPath: string | undefined;
+  let transcriptFileName: string | undefined;
+  if (includeTranscript && cleanRawTranscript) {
+    const transcriptSectionForFile = formatFullTranscriptSection(cleanRawTranscript, {
+      language,
+      youtubeVideoId: scrapedData.isYouTube ? scrapedData.videoId : undefined,
+    });
+    const tsHeader = `# ${title}\nSource: ${scrapedData.url}\n\n`;
+    const tsFileContent = `${tsHeader}${transcriptSectionForFile || cleanRawTranscript}\n`;
+    const savedTs = saveTranscriptToFile(suggestedSlug, tsFileContent);
+    savedTranscriptPath = savedTs.primaryPath;
+    transcriptFileName = savedTs.fileName;
+  }
+
   return {
     title,
     description,
@@ -1740,6 +1771,8 @@ originalUrl: "${scrapedData.url}"
     summary,
     hugoFullFile,
     savedFilePath: primaryPath,
+    savedTranscriptPath,
+    transcriptFileName,
     savedPaths: paths,
     ogImage: ogImagePath,
     images: [ogImagePath],
@@ -1916,6 +1949,20 @@ originalUrl: "${post.originalUrl || ""}"
   // Save to /app/generated
   const { paths, primaryPath } = saveHugoPostToFile(suggestedSlug, hugoFullFile);
 
+  let savedTranscriptPath: string | undefined = post.savedTranscriptPath;
+  let transcriptFileName: string | undefined = post.transcriptFileName;
+  if (post.rawTranscript && (post.savedTranscriptPath || post.transcriptFileName)) {
+    const transcriptSectionForFile = formatFullTranscriptSection(post.rawTranscript, {
+      language: targetLanguage,
+      youtubeVideoId: post.youtubeVideoId,
+    });
+    const tsHeader = `# ${title}\nSource: ${post.originalUrl || ""}\n\n`;
+    const tsFileContent = `${tsHeader}${transcriptSectionForFile || post.rawTranscript}\n`;
+    const savedTs = saveTranscriptToFile(suggestedSlug, tsFileContent);
+    savedTranscriptPath = savedTs.primaryPath;
+    transcriptFileName = savedTs.fileName;
+  }
+
   return {
     ...post,
     title,
@@ -1928,6 +1975,8 @@ originalUrl: "${post.originalUrl || ""}"
     summary,
     hugoFullFile,
     savedFilePath: primaryPath,
+    savedTranscriptPath,
+    transcriptFileName,
     savedPaths: paths,
     ogImage: ogImagePath,
     images: [ogImagePath],
@@ -2246,34 +2295,58 @@ app.get("/api/youtube/status", (_req, res) => {
   });
 });
 
-// REST API endpoint to list all generated posts stored in the volume
+// REST API endpoint to list all generated files (.md, ._ts, images/*.svg) stored in /app/generated
 app.get("/api/generated-files", (req, res) => {
   try {
-    const searchDirs = new Set<string>();
-    searchDirs.add("/app/generated");
-    if (process.env.GENERATED_DIR) {
-      searchDirs.add(process.env.GENERATED_DIR);
-    }
-    searchDirs.add(path.join(process.cwd(), "generated"));
-
     const foundFilesMap = new Map<string, any>();
 
-    for (const dir of searchDirs) {
+    for (const dir of getGeneratedDirs()) {
       if (fs.existsSync(dir)) {
         try {
-          const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md"));
-          for (const fileName of files) {
-            const fullPath = path.join(dir, fileName);
+          const entries = fs.readdirSync(dir);
+          for (const entryName of entries) {
+            if (!entryName.endsWith(".md") && !entryName.endsWith("._ts")) continue;
+            const fullPath = path.join(dir, entryName);
             const stats = fs.statSync(fullPath);
-            if (!foundFilesMap.has(fileName)) {
-              foundFilesMap.set(fileName, {
-                fileName,
+            if (!stats.isFile()) continue;
+
+            const type: GeneratedFileType = entryName.endsWith("._ts") ? "transcript" : "markdown";
+            if (!foundFilesMap.has(entryName)) {
+              foundFilesMap.set(entryName, {
+                fileName: entryName,
+                relativePath: entryName,
                 path: fullPath,
-                relativePath: `generated/${fileName}`,
+                directory: dir,
+                type,
                 sizeBytes: stats.size,
                 createdAt: stats.birthtime,
                 modifiedAt: stats.mtime,
+                downloadUrl: `/api/generated-files/download?file=${encodeURIComponent(entryName)}`,
               });
+            }
+          }
+
+          const imagesDir = path.join(dir, "images");
+          if (fs.existsSync(imagesDir)) {
+            const imgFiles = fs.readdirSync(imagesDir).filter((f) => f.endsWith(".svg"));
+            for (const imgName of imgFiles) {
+              const relKey = `images/${imgName}`;
+              const fullPath = path.join(imagesDir, imgName);
+              const stats = fs.statSync(fullPath);
+              if (!stats.isFile()) continue;
+              if (!foundFilesMap.has(relKey)) {
+                foundFilesMap.set(relKey, {
+                  fileName: imgName,
+                  relativePath: relKey,
+                  path: fullPath,
+                  directory: imagesDir,
+                  type: "og-image" as GeneratedFileType,
+                  sizeBytes: stats.size,
+                  createdAt: stats.birthtime,
+                  modifiedAt: stats.mtime,
+                  downloadUrl: `/api/generated-files/download?file=${encodeURIComponent(relKey)}`,
+                });
+              }
             }
           }
         } catch (readErr) {
@@ -2286,10 +2359,31 @@ app.get("/api/generated-files", (req, res) => {
       (a, b) => new Date(b.modifiedAt).getTime() - new Date(a.modifiedAt).getTime()
     );
 
-    res.json({ success: true, count: files.length, files });
+    res.json({ success: true, baseDir: "/app/generated", count: files.length, files });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// Secure download endpoint for scraped/generated files (.md, ._ts, images/*.svg) in /app/generated
+app.get("/api/generated-files/download", (req, res) => {
+  const rawFile = req.query.file;
+  if (typeof rawFile !== "string" || !rawFile.trim()) {
+    return res.status(400).json({ success: false, error: "Missing ?file= query parameter" });
+  }
+
+  for (const dir of getGeneratedDirs()) {
+    const resolvedTarget = resolveConstrainedGeneratedPath(dir, rawFile);
+    if (!resolvedTarget) {
+      return res.status(400).json({ success: false, error: "Invalid file path" });
+    }
+    if (fs.existsSync(resolvedTarget) && fs.statSync(resolvedTarget).isFile()) {
+      const downloadName = path.basename(resolvedTarget);
+      return res.download(resolvedTarget, downloadName);
+    }
+  }
+
+  return res.status(404).json({ success: false, error: "Requested file not found in /app/generated" });
 });
 
 // REST API POST endpoint to translate an existing generated Hugo post
@@ -2366,6 +2460,15 @@ app.get("/api/health", (req, res) => {
 
 // Serve frontend application and support Vite dev environment
 async function initServer() {
+  // Ensure /app/generated and local generated directories exist at boot
+  for (const dir of getGeneratedDirs()) {
+    try {
+      fs.mkdirSync(path.join(dir, "images"), { recursive: true });
+    } catch (dirErr: any) {
+      console.warn(`[Storage] Could not pre-create ${dir}:`, dirErr?.message);
+    }
+  }
+
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
