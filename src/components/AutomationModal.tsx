@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Copy, Check, ExternalLink, Zap, Terminal, Bookmark, Code2, X } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
+import { apiUrl } from "../utils/apiUrl";
 
 interface AutomationModalProps {
   isOpen: boolean;
@@ -30,7 +31,7 @@ export default function AutomationModal({
   
   const automationLink = `${origin}${pathname}?url=${encodeURIComponent(sampleUrl)}&proceed=1&provider=${currentProvider}&model=${currentModel}${transcriptParam}`;
   const bookmarkletCode = `javascript:(function(){window.open('${origin}${pathname}?url='+encodeURIComponent(window.location.href)+'&proceed=1&provider=${currentProvider}&model=${currentModel}${transcriptParam}','_blank');})();`;
-  const curlGetCommand = `curl -s "${origin}/api/scrape-and-generate?url=${encodeURIComponent(sampleUrl)}&provider=${currentProvider}&model=${currentModel}${transcriptParam}"`;
+  const curlGetCommand = `curl -s "${origin}${apiUrl(`/api/scrape-and-generate?url=${encodeURIComponent(sampleUrl)}&provider=${currentProvider}&model=${currentModel}${transcriptParam}`)}"`;
 
   const handleCopy = (text: string, key: string) => {
     navigator.clipboard.writeText(text);

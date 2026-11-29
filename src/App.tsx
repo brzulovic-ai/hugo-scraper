@@ -58,6 +58,7 @@ import { SUPPORTED_MODELS, detectModelProvider, AIProvider } from "./utils/model
 import { loadSavedProfile, saveUserProfile, clearSavedProfile, applyProfileToOptions } from "./utils/userProfile";
 import { generateOgImagePath } from "./utils/ogImage";
 import { buildYouTubeTimestampUrl, formatFullTranscriptSection } from "./utils/youtube";
+import { apiUrl } from "./utils/apiUrl";
 
 const PRESET_ARTICLES = [
   {
@@ -242,7 +243,7 @@ export default function App() {
     const apiKey = apiKeyVal !== undefined ? apiKeyVal : (options.ollamaApiKey || "");
     setOllamaStatus(prev => ({ ...prev, loading: true }));
     try {
-      const res = await fetch(`/api/ollama/status?endpoint=${encodeURIComponent(endpoint)}&apiKey=${encodeURIComponent(apiKey)}`);
+      const res = await fetch(apiUrl(`/api/ollama/status?endpoint=${encodeURIComponent(endpoint)}&apiKey=${encodeURIComponent(apiKey)}`));
       const data = await res.json();
       if (data.reachable) {
         setOllamaStatus({
@@ -284,7 +285,7 @@ export default function App() {
     const apiKey = apiKeyVal !== undefined ? apiKeyVal : (options.litellmApiKey || "");
     setLiteLLMStatus(prev => ({ ...prev, loading: true }));
     try {
-      const res = await fetch(`/api/litellm/status?endpoint=${encodeURIComponent(endpoint)}&apiKey=${encodeURIComponent(apiKey)}`);
+      const res = await fetch(apiUrl(`/api/litellm/status?endpoint=${encodeURIComponent(endpoint)}&apiKey=${encodeURIComponent(apiKey)}`));
       const data = await res.json();
       if (data.reachable) {
         setLiteLLMStatus({
@@ -324,7 +325,7 @@ export default function App() {
     const apiKey = apiKeyVal !== undefined ? apiKeyVal : (options.groqApiKey || "");
     setGroqStatus(prev => ({ ...prev, loading: true, error: undefined }));
     try {
-      const res = await fetch(`/api/groq/status?apiKey=${encodeURIComponent(apiKey)}`);
+      const res = await fetch(apiUrl(`/api/groq/status?apiKey=${encodeURIComponent(apiKey)}`));
       const data = await res.json();
       const models: string[] = Array.isArray(data.models) ? data.models : [];
       if (data.reachable) {
@@ -367,7 +368,7 @@ export default function App() {
   const checkGemini = useCallback(async () => {
     setGeminiStatus(prev => ({ ...prev, loading: true, error: undefined }));
     try {
-      const res = await fetch("/api/gemini/status");
+      const res = await fetch(apiUrl("/api/gemini/status"));
       const data = await res.json();
       const models: string[] = Array.isArray(data.models) ? data.models : [];
       if (data.reachable) {
@@ -405,7 +406,7 @@ export default function App() {
     setGeneratedFilesLoading(true);
     setGeneratedFilesError(null);
     try {
-      const res = await fetch("/api/generated-files");
+      const res = await fetch(apiUrl("/api/generated-files"));
       const data = await res.json();
       if (data.success && Array.isArray(data.files)) {
         setGeneratedFiles(data.files);
@@ -421,7 +422,7 @@ export default function App() {
 
   // Check Gemini and Groq status and initial model availability on mount
   useEffect(() => {
-    fetch("/api/gemini/status")
+    fetch(apiUrl("/api/gemini/status"))
       .then(res => res.json())
       .then(data => {
         const models: string[] = Array.isArray(data.models) ? data.models : [];
@@ -444,7 +445,7 @@ export default function App() {
         });
       });
 
-    fetch("/api/groq/status")
+    fetch(apiUrl("/api/groq/status"))
       .then(res => res.json())
       .then(data => {
         const models: string[] = Array.isArray(data.models) ? data.models : [];
@@ -467,7 +468,7 @@ export default function App() {
         });
       });
 
-    fetch("/api/youtube/status")
+    fetch(apiUrl("/api/youtube/status"))
       .then(res => res.json())
       .then(data => {
         setYoutubeStatus({
@@ -493,7 +494,7 @@ export default function App() {
     setError(null);
 
     try {
-      const response = await fetch("/api/scrape-and-generate", {
+      const response = await fetch(apiUrl("/api/scrape-and-generate"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -791,7 +792,7 @@ export default function App() {
     setTranslationSuccess(null);
 
     try {
-      const response = await fetch("/api/translate-post", {
+      const response = await fetch(apiUrl("/api/translate-post"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -963,7 +964,7 @@ export default function App() {
 
     if (activePost.savedTranscriptPath) {
       const element = document.createElement("a");
-      element.href = `/api/generated-files/download?file=${encodeURIComponent(fileName)}`;
+      element.href = apiUrl(`/api/generated-files/download?file=${encodeURIComponent(fileName)}`);
       element.download = fileName;
       document.body.appendChild(element);
       element.click();
@@ -2395,7 +2396,7 @@ export default function App() {
                           </div>
                         </div>
                         <a
-                          href={file.downloadUrl}
+                          href={apiUrl(file.downloadUrl)}
                           download={file.fileName}
                           className="px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-50 text-indigo-700 border border-slate-200 hover:border-indigo-200 text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
                           title={`Download ${file.relativePath} from /app/generated`}
@@ -2518,7 +2519,7 @@ export default function App() {
                           )}
                           {activePost.savedFilePath && (
                             <a
-                              href={`/api/generated-files/download?file=${encodeURIComponent(`${activePost.suggestedSlug || "hugo-post"}.md`)}`}
+                              href={apiUrl(`/api/generated-files/download?file=${encodeURIComponent(`${activePost.suggestedSlug || "hugo-post"}.md`)}`)}
                               download={`${activePost.suggestedSlug || "hugo-post"}.md`}
                               className="text-[10px] font-mono text-blue-700 hover:text-blue-900 font-bold bg-blue-50 hover:bg-blue-100 border border-blue-200/60 px-2 py-0.5 rounded flex items-center gap-1 transition-colors"
                               title="Download saved Markdown page from /app/generated"
@@ -2529,7 +2530,7 @@ export default function App() {
                           )}
                           {(activePost.savedTranscriptPath || activePost.transcriptFileName) && (
                             <a
-                              href={`/api/generated-files/download?file=${encodeURIComponent(activePost.transcriptFileName || `${activePost.suggestedSlug || "hugo-post"}._ts`)}`}
+                              href={apiUrl(`/api/generated-files/download?file=${encodeURIComponent(activePost.transcriptFileName || `${activePost.suggestedSlug || "hugo-post"}._ts`)}`)}
                               download={activePost.transcriptFileName || `${activePost.suggestedSlug || "hugo-post"}._ts`}
                               className="text-[10px] font-mono text-amber-800 hover:text-amber-950 font-bold bg-amber-50 hover:bg-amber-100 border border-amber-200/80 px-2 py-0.5 rounded flex items-center gap-1 transition-colors"
                               title="Download companion transcript (._ts) from /app/generated"
