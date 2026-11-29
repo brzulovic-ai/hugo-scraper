@@ -17,7 +17,7 @@ export default function AutomationModal({
   currentUrl,
   currentModel,
   currentProvider = "gemini",
-  includeTranscript = false,
+  includeTranscript = true,
 }: AutomationModalProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -26,7 +26,7 @@ export default function AutomationModal({
   const sampleUrl = currentUrl.trim() || "https://gohugo.io/getting-started/quick-start/";
   const origin = typeof window !== "undefined" ? window.location.origin : "https://my-hugo-generator.run.app";
   const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
-  const transcriptParam = includeTranscript ? "&includeTranscript=1" : "";
+  const transcriptParam = includeTranscript ? "&includeTranscript=1" : "&includeTranscript=0";
   
   const automationLink = `${origin}${pathname}?url=${encodeURIComponent(sampleUrl)}&proceed=1&provider=${currentProvider}&model=${currentModel}${transcriptParam}`;
   const bookmarkletCode = `javascript:(function(){window.open('${origin}${pathname}?url='+encodeURIComponent(window.location.href)+'&proceed=1&provider=${currentProvider}&model=${currentModel}${transcriptParam}','_blank');})();`;

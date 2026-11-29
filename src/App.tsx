@@ -142,11 +142,32 @@ export default function App() {
   });
   const [customLiteLLMModel, setCustomLiteLLMModel] = useState("");
   const [customGroqModel, setCustomGroqModel] = useState("");
+  const [customGeminiModel, setCustomGeminiModel] = useState("");
   const [useCustomModel, setUseCustomModel] = useState(false);
 
   const [showLiteLLMKey, setShowLiteLLMKey] = useState(false);
   const [showOllamaKey, setShowOllamaKey] = useState(false);
   const [showGroqKey, setShowGroqKey] = useState(false);
+  const [showYoutubeKey, setShowYoutubeKey] = useState(false);
+  const [youtubeStatus, setYoutubeStatus] = useState<{ checked: boolean; hasServerKey: boolean }>({
+    checked: false,
+    hasServerKey: false
+  });
+
+  const [geminiStatus, setGeminiStatus] = useState<{
+    checked: boolean;
+    reachable: boolean;
+    hasServerKey: boolean;
+    models: string[];
+    loading: boolean;
+    error?: string;
+  }>({
+    checked: false,
+    reachable: false,
+    hasServerKey: false,
+    models: [],
+    loading: false
+  });
 
   const [groqStatus, setGroqStatus] = useState<{
     checked: boolean;
@@ -172,7 +193,8 @@ export default function App() {
     provider: "gemini",
     model: "gemini-flash-lite-latest",
     remoteCapability: "google-free",
-    includeTranscript: false,
+    includeTranscript: true,
+    youtubeApiKey: "",
     ollamaBaseUrl: "http://localhost:11434",
     ollamaApiKey: "",
     groqApiKey: "",
@@ -339,8 +361,68 @@ export default function App() {
     }
   }, [options.groqApiKey, options.model, selectedProvider, useCustomModel]);
 
-  // Check Groq status and initial model availability on mount
+  // Scan and detect Gemini API status and available live models
+  const checkGemini = useCallback(async () => {
+    setGeminiStatus(prev => ({ ...prev, loading: true, error: undefined }));
+    try {
+      const res = await fetch("/api/gemini/status");
+      const data = await res.json();
+      const models: string[] = Array.isArray(data.models) ? data.models : [];
+      if (data.reachable) {
+        setGeminiStatus({
+          checked: true,
+          reachable: true,
+          hasServerKey: Boolean(data.hasServerKey),
+          models,
+          loading: false
+        });
+      } else {
+        setGeminiStatus({
+          checked: true,
+          reachable: false,
+          hasServerKey: Boolean(data.hasServerKey),
+          models: [],
+          loading: false,
+          error: data.error || "Unable to scan Gemini models"
+        });
+      }
+    } catch (err: any) {
+      setGeminiStatus(prev => ({
+        ...prev,
+        checked: true,
+        reachable: false,
+        models: [],
+        loading: false,
+        error: err.message || "Failed to connect to Gemini API"
+      }));
+    }
+  }, []);
+
+  // Check Gemini and Groq status and initial model availability on mount
   useEffect(() => {
+    fetch("/api/gemini/status")
+      .then(res => res.json())
+      .then(data => {
+        const models: string[] = Array.isArray(data.models) ? data.models : [];
+        setGeminiStatus({
+          checked: true,
+          reachable: Boolean(data.reachable),
+          hasServerKey: Boolean(data.hasServerKey),
+          models,
+          loading: false,
+          error: data.error
+        });
+      })
+      .catch(() => {
+        setGeminiStatus({
+          checked: true,
+          reachable: false,
+          hasServerKey: false,
+          models: [],
+          loading: false
+        });
+      });
+
     fetch("/api/groq/status")
       .then(res => res.json())
       .then(data => {
@@ -361,6 +443,21 @@ export default function App() {
           hasServerKey: false,
           models: [],
           loading: false
+        });
+      });
+
+    fetch("/api/youtube/status")
+      .then(res => res.json())
+      .then(data => {
+        setYoutubeStatus({
+          checked: true,
+          hasServerKey: Boolean(data.hasServerKey)
+        });
+      })
+      .catch(() => {
+        setYoutubeStatus({
+          checked: true,
+          hasServerKey: false
         });
       });
   }, []);
@@ -477,8 +574,9 @@ export default function App() {
           model: modelParam || profile?.model || defaultModelForProvider,
           remoteCapability: remoteParam || profile?.remoteCapability || "google-free",
           includeTranscript: includeTranscriptParam !== null
-            ? (includeTranscriptParam === "1" || includeTranscriptParam === "true")
-            : Boolean(profile?.includeTranscript),
+            ? (includeTranscriptParam !== "0" && includeTranscriptParam !== "false")
+            : (profile?.includeTranscript !== undefined ? Boolean(profile.includeTranscript) : true),
+          youtubeApiKey: params.get("youtubeApiKey") || params.get("youtubeKey") || "",
           ollamaBaseUrl: ollamaUrlParam || profile?.ollamaBaseUrl || "http://localhost:11434",
           ollamaApiKey: ollamaKeyParam || "",
           groqApiKey: groqKeyParam || "",
@@ -811,8 +909,24 @@ export default function App() {
             <div>
               <h1 className="text-base font-bold text-slate-900 tracking-tight flex items-center gap-2">
                 URL to Hugo Blog Generator
-                <span className="bg-emerald-100 text-emerald-800 font-mono text-[10px] font-bold px-1.5 py-0.5 rounded tracking-wide uppercase">
-                  Google Free Tier
+                <span
+                  className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded tracking-wide uppercase ${
+                    selectedProvider === "gemini"
+                      ? "bg-indigo-100 text-indigo-800"
+                      : selectedProvider === "groq"
+                      ? "bg-orange-100 text-orange-800"
+                      : selectedProvider === "ollama"
+                      ? "bg-emerald-100 text-emerald-800"
+                      : "bg-sky-100 text-sky-800"
+                  }`}
+                >
+                  {selectedProvider === "gemini"
+                    ? "Google Gemini"
+                    : selectedProvider === "groq"
+                    ? "Groq LPU"
+                    : selectedProvider === "ollama"
+                    ? "Ollama Local"
+                    : "LiteLLM Proxy"}
                 </span>
               </h1>
               <p className="text-xs text-slate-500 font-medium">Scrape web articles, format YAML front matter & export Hugo Markdown posts.</p>
@@ -1008,7 +1122,17 @@ export default function App() {
                       onClick={() => {
                         setSelectedProvider("gemini");
                         setUseCustomModel(false);
-                        setOptions(prev => ({ ...prev, provider: "gemini", model: "gemini-flash-lite-latest" }));
+                        setCustomGeminiModel("");
+                        const validDefaults = SUPPORTED_MODELS.gemini.map((m) => m.id);
+                        const allKnownGemini = [...validDefaults, ...geminiStatus.models];
+                        setOptions(prev => ({
+                          ...prev,
+                          provider: "gemini",
+                          model: allKnownGemini.includes(prev.model) ? prev.model : "gemini-flash-lite-latest"
+                        }));
+                        if (!geminiStatus.checked) {
+                          checkGemini();
+                        }
                       }}
                       className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all ${
                         selectedProvider === "gemini"
@@ -1116,6 +1240,19 @@ export default function App() {
                         </span>
                       </label>
 
+                      {selectedProvider === "gemini" && (
+                        <button
+                          type="button"
+                          onClick={() => checkGemini()}
+                          disabled={geminiStatus.loading || loading}
+                          className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/70 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60"
+                          title="Scan available models from Gemini API"
+                        >
+                          <RefreshCw size={10} className={geminiStatus.loading ? "animate-spin" : ""} />
+                          <span>{geminiStatus.loading ? "Scanning..." : "Scan Models"}</span>
+                        </button>
+                      )}
+
                       {selectedProvider === "groq" && (
                         <button
                           type="button"
@@ -1159,16 +1296,49 @@ export default function App() {
                     {selectedProvider === "gemini" && (
                       <select
                         id="model-select"
-                        value={options.model}
-                        onChange={(e) => setOptions({ ...options, model: e.target.value })}
+                        value={useCustomModel ? "__custom__" : options.model}
+                        onChange={(e) => {
+                          if (e.target.value === "__custom__") {
+                            setUseCustomModel(true);
+                            setCustomGeminiModel(options.model || "");
+                          } else {
+                            setUseCustomModel(false);
+                            setCustomGeminiModel("");
+                            setOptions({ ...options, model: e.target.value });
+                          }
+                        }}
                         disabled={loading}
                         className="w-full text-xs py-2 px-2.5 rounded-xl border border-slate-200 bg-white font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-slate-800"
                       >
-                        {SUPPORTED_MODELS.gemini.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name} ({m.tag})
-                          </option>
-                        ))}
+                        {options.model &&
+                          !useCustomModel &&
+                          !SUPPORTED_MODELS.gemini.some((m) => m.id === options.model) &&
+                          !geminiStatus.models.includes(options.model) && (
+                            <option value={options.model}>
+                              {options.model} (Current / Saved)
+                            </option>
+                          )}
+                        <optgroup label="Default Gemini Models">
+                          {SUPPORTED_MODELS.gemini.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} ({m.tag})
+                            </option>
+                          ))}
+                        </optgroup>
+                        {geminiStatus.models.filter((mId) => !SUPPORTED_MODELS.gemini.some((m) => m.id === mId)).length > 0 && (
+                          <optgroup label={`Scanned from Gemini API (${geminiStatus.models.length})`}>
+                            {geminiStatus.models
+                              .filter((mId) => !SUPPORTED_MODELS.gemini.some((m) => m.id === mId))
+                              .map((mId) => (
+                                <option key={mId} value={mId}>
+                                  ✨ {mId}
+                                </option>
+                              ))}
+                          </optgroup>
+                        )}
+                        <optgroup label="Custom">
+                          <option value="__custom__">✏️ Custom Gemini Model ID...</option>
+                        </optgroup>
                       </select>
                     )}
 
@@ -1639,29 +1809,117 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Include Full Transcript Option */}
-                <label className="flex items-start gap-3 p-3 rounded-xl border border-slate-200/80 bg-slate-50/70 hover:bg-indigo-50/40 hover:border-indigo-200/80 transition-all cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(options.includeTranscript)}
-                    onChange={(e) => setOptions({ ...options, includeTranscript: e.target.checked })}
-                    disabled={loading}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                  />
-                  <div className="flex-1 min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs font-bold text-slate-800">
-                        Inclure le transcript complet dans le post
+                {selectedProvider === "gemini" && (geminiStatus.checked || useCustomModel) && (
+                  <div className="p-3 bg-indigo-50/50 rounded-xl border border-indigo-100 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-indigo-950">
+                      <span className="flex items-center gap-1.5">
+                        <Sparkles size={12} className="text-indigo-600" />
+                        <span>Google Gemini Models</span>
                       </span>
-                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60">
-                        Full Transcript
-                      </span>
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+                        {geminiStatus.loading ? (
+                          <span className="text-slate-500 flex items-center gap-1">
+                            <RefreshCw size={11} className="animate-spin" /> Scanning...
+                          </span>
+                        ) : geminiStatus.reachable ? (
+                          <span className="bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full flex items-center gap-1">
+                            <CheckCircle2 size={10} /> Connected ({geminiStatus.models.length} models)
+                          </span>
+                        ) : geminiStatus.error ? (
+                          <span className="bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full flex items-center gap-1" title={geminiStatus.error}>
+                            <XCircle size={10} /> {geminiStatus.hasServerKey ? "Scan Unavailable" : "Server Key Missing"}
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => checkGemini()}
+                          disabled={geminiStatus.loading}
+                          className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold text-[11px] flex items-center gap-1 shrink-0 transition-colors shadow-2xs cursor-pointer disabled:opacity-60"
+                        >
+                          <RefreshCw size={11} className={geminiStatus.loading ? "animate-spin" : ""} />
+                          <span>Scan Models</span>
+                        </button>
+                      </div>
                     </div>
-                    <p className="text-[11px] text-slate-500 leading-snug">
-                      Ajoute automatiquement la transcription complète avec liens vers les timestamps à la fin de l&apos;article Hugo généré.
-                    </p>
+
+                    {useCustomModel && (
+                      <div className="pt-1">
+                        <label className="block text-[10px] font-bold text-indigo-950 uppercase tracking-wider mb-1">
+                          Custom Gemini Model ID:
+                        </label>
+                        <input
+                          type="text"
+                          value={customGeminiModel}
+                          onChange={(e) => {
+                            setCustomGeminiModel(e.target.value);
+                            setOptions({ ...options, model: e.target.value });
+                          }}
+                          placeholder="e.g. gemini-flash-lite-latest, gemini-4-hydrogen"
+                          className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white font-mono text-slate-800 focus:outline-none"
+                        />
+                      </div>
+                    )}
                   </div>
-                </label>
+                )}
+
+                {/* Include Full Transcript Option & YouTube API Key */}
+                <div className="space-y-2.5 p-3 rounded-xl border border-slate-200/80 bg-slate-50/70">
+                  <label className="flex items-start gap-3 hover:opacity-95 transition-all cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(options.includeTranscript)}
+                      onChange={(e) => setOptions({ ...options, includeTranscript: e.target.checked })}
+                      disabled={loading}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                    />
+                    <div className="flex-1 min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-bold text-slate-800">
+                          Inclure le transcript complet dans le post
+                        </span>
+                        <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60">
+                          Full Transcript
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 leading-snug">
+                        Ajoute automatiquement la transcription complète avec liens vers les timestamps à la fin de l&apos;article Hugo généré.
+                      </p>
+                    </div>
+                  </label>
+
+                  <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label htmlFor="youtube-api-key-input" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
+                        <Key size={11} className="text-rose-600" />
+                        <span>YOUTUBE API KEY</span>
+                      </label>
+                      {youtubeStatus.hasServerKey && (
+                        <span className="text-[10px] bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full flex items-center gap-1">
+                          <CheckCircle2 size={10} /> Server Key Configured
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative flex items-center">
+                      <input
+                        id="youtube-api-key-input"
+                        type={showYoutubeKey ? "text" : "password"}
+                        value={options.youtubeApiKey || ""}
+                        onChange={(e) => setOptions({ ...options, youtubeApiKey: e.target.value })}
+                        disabled={loading}
+                        placeholder={youtubeStatus.hasServerKey ? "Using server YOUTUBE_API_KEY (optional override)" : "Optional YouTube Data API v3 Key (AIza...)"}
+                        className="w-full text-xs pl-2.5 pr-8 py-1.5 rounded-lg border border-slate-200 bg-white font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowYoutubeKey(!showYoutubeKey)}
+                        className="absolute right-2 text-slate-400 hover:text-slate-600"
+                        title={showYoutubeKey ? "Hide YouTube API key" : "Show YouTube API key"}
+                      >
+                        {showYoutubeKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
 
                 {/* Customization & Saved Profile Toggle */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">

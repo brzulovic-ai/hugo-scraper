@@ -350,8 +350,16 @@ async function scrapeAndSummarizeTikTok(targetUrl: string, details?: { username?
   };
 }
 
-// Extract YouTube transcript, oEmbed details, and metadata
-async function scrapeAndTranscribeYouTube(targetUrl: string, videoId: string): Promise<ScrapedResult> {
+// Extract YouTube transcript, oEmbed details, and Data API v3 metadata
+async function scrapeAndTranscribeYouTube(
+  targetUrl: string,
+  videoId: string,
+  youtubeApiKey?: string
+): Promise<ScrapedResult> {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    throw new Error("Invalid YouTube video ID.");
+  }
+
   let title = "YouTube Video";
   let author = "YouTube Creator";
   let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`;
@@ -360,15 +368,42 @@ async function scrapeAndTranscribeYouTube(targetUrl: string, videoId: string): P
 
   console.log(`[YouTube] Fetching metadata and transcript for video ID: ${videoId}`);
 
-  // 1. Fetch official oEmbed metadata
+  // 0. If YOUTUBE_API_KEY is configured or provided, enrich metadata & chapters via YouTube Data API v3
+  const rawKey = (youtubeApiKey || process.env.YOUTUBE_API_KEY || "").trim();
+  const effectiveYoutubeKey = rawKey && rawKey !== "MY_YOUTUBE_API_KEY" ? rawKey : "";
+  if (effectiveYoutubeKey) {
+    try {
+      const apiUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${encodeURIComponent(videoId)}&key=${encodeURIComponent(effectiveYoutubeKey)}`;
+      const apiRes = await fetch(apiUrl, { signal: AbortSignal.timeout(6000) });
+      if (apiRes.ok) {
+        const apiData: any = await apiRes.json();
+        const snippet = apiData?.items?.[0]?.snippet;
+        if (snippet) {
+          if (snippet.title) title = snippet.title;
+          if (snippet.channelTitle) author = snippet.channelTitle;
+          if (snippet.description) description = snippet.description;
+          const thumbs = snippet.thumbnails;
+          const bestThumb = thumbs?.maxres?.url || thumbs?.standard?.url || thumbs?.high?.url || thumbs?.medium?.url;
+          if (bestThumb) thumbnailUrl = bestThumb;
+          console.log(`[YouTube] Enriched metadata & description via YouTube Data API v3.`);
+        }
+      } else {
+        console.warn(`[YouTube] Data API v3 returned status ${apiRes.status}`);
+      }
+    } catch (ytApiErr: any) {
+      console.warn(`[YouTube] Data API v3 fetch notice: ${ytApiErr?.message || "request failed"}`);
+    }
+  }
+
+  // 1. Fetch official oEmbed metadata (fallback / supplement)
   try {
     const oembedUrl = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
     const oembedRes = await fetch(oembedUrl, { signal: AbortSignal.timeout(6000) });
     if (oembedRes.ok) {
       const oembedData: any = await oembedRes.json();
-      if (oembedData.title) title = oembedData.title;
-      if (oembedData.author_name) author = oembedData.author_name;
-      if (oembedData.thumbnail_url) thumbnailUrl = oembedData.thumbnail_url;
+      if (oembedData.title && title === "YouTube Video") title = oembedData.title;
+      if (oembedData.author_name && author === "YouTube Creator") author = oembedData.author_name;
+      if (oembedData.thumbnail_url && !thumbnailUrl) thumbnailUrl = oembedData.thumbnail_url;
     }
   } catch (err) {
     console.warn(`[YouTube] oEmbed fetch notice:`, err);
@@ -484,7 +519,9 @@ async function scrapeAndTranscribeYouTube(targetUrl: string, videoId: string): P
   }
 
   let contentBlock = "";
-  if (transcriptText) {
+  if (transcriptText && description) {
+    contentBlock = `[YouTube Video Description & Chapters]:\n${description.slice(0, 4000)}\n\n[YouTube Video Transcript with Timestamps]:\n${transcriptText}`;
+  } else if (transcriptText) {
     contentBlock = `[YouTube Video Transcript with Timestamps]:\n${transcriptText}`;
   } else if (description) {
     contentBlock = `[YouTube Video Description & Overview]:\n${description}`;
@@ -506,7 +543,11 @@ async function scrapeAndTranscribeYouTube(targetUrl: string, videoId: string): P
 }
 
 // Scrape URL and extract content with fallback remote capabilities
-async function scrapeUrl(targetUrl: string, remoteCapability: string = "google-free"): Promise<ScrapedResult> {
+async function scrapeUrl(
+  targetUrl: string,
+  remoteCapability: string = "google-free",
+  youtubeApiKey?: string
+): Promise<ScrapedResult> {
   let formattedUrl = targetUrl.trim();
   if (!/^https?:\/\//i.test(formattedUrl)) {
     formattedUrl = `https://${formattedUrl}`;
@@ -523,7 +564,7 @@ async function scrapeUrl(targetUrl: string, remoteCapability: string = "google-f
   if (isYouTubeUrl(formattedUrl)) {
     const videoId = extractYouTubeVideoId(formattedUrl);
     if (videoId) {
-      return await scrapeAndTranscribeYouTube(formattedUrl, videoId);
+      return await scrapeAndTranscribeYouTube(formattedUrl, videoId, youtubeApiKey);
     }
   }
 
@@ -1230,8 +1271,7 @@ async function executeModelCompletion(params: {
   } else {
     // Gemini with fallback
     const ai = getAiClient();
-    const validModels = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-flash-latest"];
-    const targetModel = validModels.includes(model) ? model : "gemini-flash-lite-latest";
+    const targetModel = (model || "").trim() || "gemini-flash-lite-latest";
 
     const generateConfig = {
       contents: userPrompt,
@@ -1363,6 +1403,7 @@ async function handleScrapeAndGenerate(params: {
   model?: string;
   remoteCapability?: string;
   includeTranscript?: boolean;
+  youtubeApiKey?: string;
   ollamaBaseUrl?: string;
   ollamaApiKey?: string;
   groqApiKey?: string;
@@ -1379,7 +1420,8 @@ async function handleScrapeAndGenerate(params: {
     provider,
     model = "gemini-flash-lite-latest",
     remoteCapability = "google-free",
-    includeTranscript = false,
+    includeTranscript = true,
+    youtubeApiKey,
     ollamaBaseUrl,
     ollamaApiKey,
     groqApiKey,
@@ -1392,7 +1434,7 @@ async function handleScrapeAndGenerate(params: {
   }
 
   // 1. Scrape the URL using chosen remote capability
-  const scrapedData = await scrapeUrl(url, remoteCapability);
+  const scrapedData = await scrapeUrl(url, remoteCapability, youtubeApiKey);
   const currentDate = new Date().toISOString();
   const effectiveAuthor = author && author !== "Personal Blog" ? author : (scrapedData.author || author || "Personal Blog");
   const langRule = getLanguagePromptRules(language);
@@ -1608,6 +1650,7 @@ ${scrapedData.scrapedContent}
     (scrapedData.isYouTube ? scrapedData.scrapedContent : "") ||
     ""
   )
+    .replace(/^\[YouTube Video Description & Chapters\]:[\s\S]*?(?=\[YouTube Video Transcript with Timestamps\]:)/i, "")
     .replace(/^\[YouTube Video Transcript with Timestamps\]:\s*/i, "")
     .trim();
 
@@ -2129,6 +2172,80 @@ app.get("/api/groq/status", async (req, res) => {
   }
 });
 
+// Check Gemini status and scan live models via @google/genai SDK
+app.get("/api/gemini/status", async (_req, res) => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const hasServerKey = Boolean(apiKey && apiKey !== "MY_GEMINI_API_KEY");
+
+  if (!hasServerKey) {
+    return res.json({
+      success: true,
+      reachable: false,
+      hasServerKey: false,
+      modelsCount: 0,
+      models: [],
+      error: "GEMINI_API_KEY is not configured in Secrets"
+    });
+  }
+
+  try {
+    const ai = getAiClient();
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const rawModels: string[] = [];
+
+    for await (const m of pager) {
+      const rawName = (m?.name || "").replace(/^models\//, "").trim();
+      if (!rawName || !rawName.toLowerCase().includes("gemini")) continue;
+      if (Array.isArray(m.supportedActions) && m.supportedActions.length > 0 && !m.supportedActions.includes("generateContent")) {
+        continue;
+      }
+      const lower = rawName.toLowerCase();
+      if (
+        lower.includes("embedding") ||
+        lower.includes("imagen") ||
+        lower.includes("veo") ||
+        lower.includes("lyria") ||
+        lower.includes("tts") ||
+        lower.includes("transcribe") ||
+        lower.includes("live") ||
+        lower.includes("-image")
+      ) {
+        continue;
+      }
+      rawModels.push(rawName);
+    }
+
+    const models = Array.from(new Set<string>(rawModels)).sort((a, b) => a.localeCompare(b));
+
+    return res.json({
+      success: true,
+      reachable: true,
+      hasServerKey: true,
+      modelsCount: models.length,
+      models
+    });
+  } catch (err: any) {
+    return res.json({
+      success: true,
+      reachable: false,
+      hasServerKey: true,
+      modelsCount: 0,
+      models: [],
+      error: err.message || "Failed to scan Gemini models"
+    });
+  }
+});
+
+// Check YouTube Data API key status on server
+app.get("/api/youtube/status", (_req, res) => {
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  const hasServerKey = Boolean(apiKey && apiKey !== "MY_YOUTUBE_API_KEY");
+  res.json({
+    success: true,
+    hasServerKey
+  });
+});
+
 // REST API endpoint to list all generated posts stored in the volume
 app.get("/api/generated-files", (req, res) => {
   try {
@@ -2221,7 +2338,11 @@ app.get("/api/scrape-and-generate", async (req, res) => {
       provider: req.query.provider as any,
       model: req.query.model as string,
       remoteCapability: req.query.remoteCapability as string,
-      includeTranscript: req.query.includeTranscript === "true" || req.query.includeTranscript === "1",
+      includeTranscript:
+        req.query.includeTranscript !== undefined
+          ? req.query.includeTranscript === "true" || req.query.includeTranscript === "1"
+          : true,
+      youtubeApiKey: (req.query.youtubeApiKey || req.query.youtubeKey) as string,
       ollamaBaseUrl: req.query.ollamaBaseUrl as string,
       ollamaApiKey: (req.query.ollamaApiKey || req.query.ollamaKey) as string,
       groqApiKey: (req.query.groqApiKey || req.query.groqKey) as string,

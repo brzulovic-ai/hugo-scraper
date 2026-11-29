@@ -59,6 +59,7 @@ export interface GenerationOptions {
   model: string;
   remoteCapability: string; // "google-free" | "direct" | "reader-proxy"
   includeTranscript?: boolean;
+  youtubeApiKey?: string;
   ollamaBaseUrl?: string;
   ollamaApiKey?: string;
   groqApiKey?: string;
