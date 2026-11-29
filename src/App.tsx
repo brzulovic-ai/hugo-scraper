@@ -59,6 +59,7 @@ import { loadSavedProfile, saveUserProfile, clearSavedProfile, applyProfileToOpt
 import { generateOgImagePath } from "./utils/ogImage";
 import { buildYouTubeTimestampUrl, formatFullTranscriptSection } from "./utils/youtube";
 import { apiUrl } from "./utils/apiUrl";
+import { DEFAULT_LITELLM_BASE_URL, formatEndpointHostLabel } from "./utils/litellm";
 
 const PRESET_ARTICLES = [
   {
@@ -132,12 +133,15 @@ export default function App() {
   const [litellmStatus, setLiteLLMStatus] = useState<{
     checked: boolean;
     reachable: boolean;
+    hasServerKey?: boolean;
+    serverEndpoint?: string;
     models: string[];
     loading: boolean;
     error?: string;
   }>({
     checked: false,
     reachable: false,
+    hasServerKey: false,
     models: [],
     loading: false
   });
@@ -281,42 +285,57 @@ export default function App() {
 
   // Scan and detect LiteLLM Proxy endpoint and configured models
   const checkLiteLLM = useCallback(async (endpointUrl?: string, apiKeyVal?: string) => {
-    const endpoint = endpointUrl || options.litellmBaseUrl || "http://192.168.1.17:4100";
-    const apiKey = apiKeyVal !== undefined ? apiKeyVal : (options.litellmApiKey || "");
-    setLiteLLMStatus(prev => ({ ...prev, loading: true }));
+    const rawEndpoint = (endpointUrl !== undefined ? endpointUrl : options.litellmBaseUrl || "").trim();
+    const apiKey = (apiKeyVal !== undefined ? apiKeyVal : (options.litellmApiKey || "")).trim();
+    setLiteLLMStatus(prev => ({ ...prev, loading: true, error: undefined }));
     try {
-      const res = await fetch(apiUrl(`/api/litellm/status?endpoint=${encodeURIComponent(endpoint)}&apiKey=${encodeURIComponent(apiKey)}`));
+      const qs = new URLSearchParams();
+      if (rawEndpoint) qs.set("endpoint", rawEndpoint);
+      if (apiKey) qs.set("apiKey", apiKey);
+      const queryString = qs.toString();
+      const res = await fetch(apiUrl(`/api/litellm/status${queryString ? `?${queryString}` : ""}`));
       const data = await res.json();
+      const models: string[] = Array.isArray(data.models) ? data.models : [];
+
+      if (!rawEndpoint && data.endpoint) {
+        setOptions(prev => ({ ...prev, litellmBaseUrl: data.endpoint }));
+      }
+
       if (data.reachable) {
         setLiteLLMStatus({
           checked: true,
           reachable: true,
-          models: data.models || [],
+          hasServerKey: Boolean(data.hasServerKey),
+          serverEndpoint: data.serverEndpoint || data.endpoint,
+          models,
           loading: false
         });
-        if (data.models && data.models.length > 0 && selectedProvider === "litellm") {
-          const currentInList = data.models.includes(options.model);
+        if (models.length > 0 && selectedProvider === "litellm") {
+          const currentInList = models.includes(options.model);
           if (!currentInList) {
-            setOptions(prev => ({ ...prev, model: data.models[0] }));
+            setOptions(prev => ({ ...prev, model: models[0] }));
           }
         }
       } else {
         setLiteLLMStatus({
           checked: true,
           reachable: false,
+          hasServerKey: Boolean(data.hasServerKey),
+          serverEndpoint: data.serverEndpoint || data.endpoint,
           models: [],
           loading: false,
           error: data.error || "LiteLLM Proxy is not reachable"
         });
       }
     } catch (err: any) {
-      setLiteLLMStatus({
+      setLiteLLMStatus(prev => ({
+        ...prev,
         checked: true,
         reachable: false,
         models: [],
         loading: false,
         error: err.message || "Failed to connect to LiteLLM Proxy"
-      });
+      }));
     }
   }, [options.litellmBaseUrl, options.litellmApiKey, options.model, selectedProvider]);
 
@@ -481,6 +500,64 @@ export default function App() {
           checked: true,
           hasServerKey: false
         });
+      });
+
+    const urlParams = typeof window !== "undefined" && window.location.search
+      ? new URLSearchParams(window.location.search)
+      : null;
+    const savedProfileAtMount = loadSavedProfile();
+    const explicitLitellmEndpoint = (
+      urlParams?.get("litellmBaseUrl") ||
+      urlParams?.get("litellmUrl") ||
+      savedProfileAtMount?.litellmBaseUrl ||
+      ""
+    ).trim();
+    const explicitLitellmKey = (
+      urlParams?.get("litellmApiKey") ||
+      urlParams?.get("litellmKey") ||
+      ""
+    ).trim();
+
+    const shouldProbeLitellmOnMount =
+      urlParams?.get("provider") === "litellm" ||
+      savedProfileAtMount?.provider === "litellm";
+
+    const litellmQs = new URLSearchParams();
+    if (explicitLitellmEndpoint) litellmQs.set("endpoint", explicitLitellmEndpoint);
+    if (explicitLitellmKey) litellmQs.set("apiKey", explicitLitellmKey);
+    if (!shouldProbeLitellmOnMount) litellmQs.set("configOnly", "1");
+    const litellmQuery = litellmQs.toString();
+
+    fetch(apiUrl(`/api/litellm/status${litellmQuery ? `?${litellmQuery}` : ""}`))
+      .then(res => res.json())
+      .then(data => {
+        const models: string[] = Array.isArray(data.models) ? data.models : [];
+        const serverEndpoint = data.serverEndpoint || data.endpoint || DEFAULT_LITELLM_BASE_URL;
+        setLiteLLMStatus({
+          checked: shouldProbeLitellmOnMount,
+          reachable: Boolean(data.reachable),
+          hasServerKey: Boolean(data.hasServerKey),
+          serverEndpoint,
+          models,
+          loading: false,
+          error: shouldProbeLitellmOnMount ? data.error : undefined
+        });
+        if (!explicitLitellmEndpoint && serverEndpoint) {
+          setOptions(prev => ({
+            ...prev,
+            litellmBaseUrl: serverEndpoint
+          }));
+        }
+      })
+      .catch(() => {
+        setLiteLLMStatus(prev => ({
+          ...prev,
+          checked: shouldProbeLitellmOnMount,
+          reachable: false,
+          hasServerKey: false,
+          models: [],
+          loading: false
+        }));
       });
 
     fetchGeneratedFiles();
@@ -1203,7 +1280,7 @@ export default function App() {
                       {selectedProvider === "gemini" && "⚡ Google Gemini Free Tier"}
                       {selectedProvider === "groq" && "🚀 Groq Free Ultra-Fast LPU"}
                       {selectedProvider === "ollama" && "🦙 Ollama Local Free Engine"}
-                      {selectedProvider === "litellm" && "🌐 LiteLLM Proxy (192.168.1.17:4100)"}
+                      {selectedProvider === "litellm" && `🌐 LiteLLM Proxy (${formatEndpointHostLabel(options.litellmBaseUrl || litellmStatus.serverEndpoint)})`}
                     </span>
                   </div>
 
@@ -1723,6 +1800,12 @@ export default function App() {
                         />
                       </div>
                     )}
+
+                    {!ollamaStatus.loading && ollamaStatus.checked && !ollamaStatus.reachable && ollamaStatus.error && (
+                      <div className="p-2 bg-amber-100/70 border border-amber-200 rounded-lg text-[11px] text-amber-900 font-mono break-all">
+                        {ollamaStatus.error}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1734,6 +1817,11 @@ export default function App() {
                         <span>LiteLLM Proxy Host &amp; Credentials</span>
                       </div>
                       <div className="flex items-center gap-1.5 text-[11px]">
+                        {litellmStatus.hasServerKey && (
+                          <span className="text-emerald-700 font-semibold flex items-center gap-1 bg-emerald-100/80 px-2 py-0.5 rounded-full">
+                            <CheckCircle2 size={10} /> Server Key Configured
+                          </span>
+                        )}
                         {litellmStatus.loading ? (
                           <span className="text-slate-500 flex items-center gap-1">
                             <RefreshCw size={11} className="animate-spin" /> Connecting...
@@ -1757,9 +1845,9 @@ export default function App() {
                         <div className="flex-1">
                           <input
                             type="text"
-                            value={options.litellmBaseUrl || "http://192.168.1.17:4100"}
+                            value={options.litellmBaseUrl ?? ""}
                             onChange={(e) => setOptions({ ...options, litellmBaseUrl: e.target.value })}
-                            placeholder="http://192.168.1.17:4100"
+                            placeholder={litellmStatus.serverEndpoint || DEFAULT_LITELLM_BASE_URL}
                             className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-sky-200 bg-white font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-500"
                           />
                         </div>
@@ -1767,7 +1855,7 @@ export default function App() {
                           type="button"
                           onClick={() => checkLiteLLM(options.litellmBaseUrl, options.litellmApiKey)}
                           disabled={litellmStatus.loading}
-                          className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-semibold text-xs flex items-center gap-1 shrink-0 transition-colors shadow-2xs cursor-pointer"
+                          className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-semibold text-xs flex items-center gap-1 shrink-0 transition-colors shadow-2xs cursor-pointer disabled:opacity-60"
                         >
                           <RefreshCw size={12} className={litellmStatus.loading ? "animate-spin" : ""} />
                           <span>Scan Models</span>
@@ -1779,7 +1867,11 @@ export default function App() {
                           type={showLiteLLMKey ? "text" : "password"}
                           value={options.litellmApiKey || ""}
                           onChange={(e) => setOptions({ ...options, litellmApiKey: e.target.value })}
-                          placeholder="LiteLLM Master Key (sk-... / proxy api key)"
+                          placeholder={
+                            litellmStatus.hasServerKey
+                              ? "Using server LITELLM_API_KEY (optional override)"
+                              : "LiteLLM Master Key (sk-... / proxy api key)"
+                          }
                           className="w-full text-xs pl-2.5 pr-8 py-1.5 rounded-lg border border-sky-200 bg-white font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-500"
                         />
                         <button
@@ -1791,6 +1883,20 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+
+                    {!litellmStatus.loading && litellmStatus.checked && !litellmStatus.reachable && litellmStatus.error && (
+                      <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg space-y-1 text-[11px] text-amber-900">
+                        <div className="font-mono break-all font-semibold">{litellmStatus.error}</div>
+                        {/^https:\/\//i.test((options.litellmBaseUrl || "").trim()) &&
+                          /timed out|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|CERT|TLS|fetch failed/i.test(litellmStatus.error) && (
+                            <p className="text-amber-800/90 leading-snug">
+                              Tip: If this app runs inside Docker on the same LAN as LiteLLM, your router may block Hairpin NAT to your DDNS domain—try{" "}
+                              <code className="bg-amber-100 px-1 rounded font-mono">{DEFAULT_LITELLM_BASE_URL}</code>{" "}
+                              (or check TLS/firewall access to the DDNS host).
+                            </p>
+                          )}
+                      </div>
+                    )}
 
                     {useCustomModel && (
                       <div className="pt-1">
@@ -1810,7 +1916,10 @@ export default function App() {
                       </div>
                     )}
                     <p className="text-[11px] text-sky-800/80 leading-normal">
-                      Connects directly to your LiteLLM Proxy OpenAI-compatible gateway at <code className="bg-sky-100/80 px-1 py-0.5 rounded font-mono font-semibold text-sky-900">192.168.1.17:4100</code>.
+                      Connects directly to your LiteLLM Proxy OpenAI-compatible gateway at{" "}
+                      <code className="bg-sky-100/80 px-1 py-0.5 rounded font-mono font-semibold text-sky-900 break-all">
+                        {(options.litellmBaseUrl || "").trim() || litellmStatus.serverEndpoint || DEFAULT_LITELLM_BASE_URL}
+                      </code>.
                     </p>
                   </div>
                 )}
@@ -1900,6 +2009,12 @@ export default function App() {
                         console.groq.com/keys
                       </a>.
                     </p>
+
+                    {!groqStatus.loading && groqStatus.checked && !groqStatus.reachable && groqStatus.error && (
+                      <div className="p-2 bg-amber-100/70 border border-amber-200 rounded-lg text-[11px] text-amber-900 font-mono break-all">
+                        {groqStatus.error}
+                      </div>
+                    )}
                   </div>
                 )}
 

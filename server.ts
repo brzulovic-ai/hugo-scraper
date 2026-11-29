@@ -16,6 +16,15 @@ import {
   GeneratedFileType,
   LanguageFileSuffix,
 } from "./src/utils/generatedFiles";
+import {
+  DEFAULT_LITELLM_BASE_URL,
+  isValidLiteLLMUrlCandidate,
+  normalizeLiteLLMBaseUrl,
+  buildLiteLLMModelScanUrls,
+  buildLiteLLMChatUrls,
+  extractLiteLLMModelsFromPayload,
+  formatProxyFetchError,
+} from "./src/utils/litellm";
 
 // Load environment variables
 dotenv.config();
@@ -981,8 +990,10 @@ async function generateWithLiteLLM(params: {
   apiKey?: string;
 }): Promise<{ resultJson: any; modelUsed: string }> {
   const { systemInstruction, userPrompt, model, baseUrl, apiKey } = params;
-  let targetBaseUrl = (baseUrl || process.env.LITELLM_BASE_URL || "http://192.168.1.17:4100").trim();
-  targetBaseUrl = targetBaseUrl.replace(/\/+$/, "");
+  const targetBaseUrl = normalizeLiteLLMBaseUrl(
+    baseUrl || process.env.LITELLM_BASE_URL,
+    DEFAULT_LITELLM_BASE_URL
+  );
 
   const effectiveApiKey = (apiKey || process.env.LITELLM_API_KEY || "").trim();
   const targetModel = (model || "").trim();
@@ -993,15 +1004,14 @@ async function generateWithLiteLLM(params: {
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    "Accept": "application/json",
     "User-Agent": "aistudio-hugo-builder"
   };
   if (effectiveApiKey) {
     headers["Authorization"] = `Bearer ${effectiveApiKey}`;
   }
 
-  const endpointCandidates = targetBaseUrl.endsWith("/v1")
-    ? [`${targetBaseUrl}/chat/completions`]
-    : [`${targetBaseUrl}/v1/chat/completions`, `${targetBaseUrl}/chat/completions`];
+  const endpointCandidates = buildLiteLLMChatUrls(targetBaseUrl);
 
   const payloadWithFormat = {
     model: targetModel,
@@ -1047,7 +1057,14 @@ async function generateWithLiteLLM(params: {
       }
 
       if (response.ok) {
-        const resData: any = await response.json();
+        const rawText = await response.text();
+        let resData: any;
+        try {
+          resData = JSON.parse(rawText);
+        } catch {
+          const contentType = response.headers.get("content-type") || "unknown";
+          throw new Error(`LiteLLM Proxy returned non-JSON response (${contentType}) from ${endpoint}`);
+        }
         const rawContent = resData.choices?.[0]?.message?.content;
         if (!rawContent) {
           throw new Error("LiteLLM Proxy returned an empty message completion.");
@@ -1060,12 +1077,13 @@ async function generateWithLiteLLM(params: {
         try {
           parsedErr = JSON.parse(errText);
         } catch {}
-        const message = parsedErr?.error?.message || errText || `LiteLLM Proxy returned status ${response.status}`;
+        const message = parsedErr?.error?.message || parsedErr?.detail || errText.slice(0, 240) || `LiteLLM Proxy returned status ${response.status}`;
         lastError = new Error(`LiteLLM Proxy error (${response.status}) at ${endpoint}: ${message}`);
       }
     } catch (fetchErr: any) {
-      lastError = fetchErr;
-      console.warn(`[LiteLLM] Connection to ${endpoint} failed: ${fetchErr.message}`);
+      const formatted = formatProxyFetchError(fetchErr, endpoint);
+      lastError = new Error(formatted);
+      console.warn(`[LiteLLM] Connection to ${endpoint} failed: ${formatted}`);
     }
   }
 
@@ -2247,82 +2265,128 @@ app.get("/api/ollama/status", async (req, res) => {
       reachable: false,
       endpoint,
       hasProvidedKey: Boolean(apiKey),
-      error: err.message || "Connection refused"
+      error: formatProxyFetchError(err, endpoint) || "Connection refused"
     });
   }
 });
 
 // Check LiteLLM Proxy status and fetch configured models / routes
 app.get("/api/litellm/status", async (req, res) => {
-  let endpoint = ((req.query.endpoint as string) || process.env.LITELLM_BASE_URL || "http://192.168.1.17:4100").trim().replace(/\/+$/, "");
-  const apiKey = ((req.query.apiKey as string) || process.env.LITELLM_API_KEY || "").trim();
+  const serverEndpoint = normalizeLiteLLMBaseUrl(process.env.LITELLM_BASE_URL, DEFAULT_LITELLM_BASE_URL);
+  const queryEndpoint = ((req.query.endpoint as string) || "").trim();
+  const userApiKey = ((req.query.apiKey as string) || "").trim();
   const hasServerKey = Boolean(process.env.LITELLM_API_KEY && process.env.LITELLM_API_KEY !== "MY_LITELLM_API_KEY");
-  
+  const configOnly = req.query.configOnly === "1" || req.query.configOnly === "true";
+
+  if (queryEndpoint && !isValidLiteLLMUrlCandidate(queryEndpoint)) {
+    return res.json({
+      success: true,
+      reachable: false,
+      endpoint: queryEndpoint,
+      serverEndpoint,
+      hasServerKey,
+      hasProvidedKey: Boolean(userApiKey),
+      modelsCount: 0,
+      models: [],
+      error: `Invalid LiteLLM Proxy URL: "${queryEndpoint}"`
+    });
+  }
+
+  const endpoint = queryEndpoint ? normalizeLiteLLMBaseUrl(queryEndpoint, serverEndpoint) : serverEndpoint;
+
+  if (configOnly) {
+    return res.json({
+      success: true,
+      reachable: false,
+      endpoint,
+      serverEndpoint,
+      hasServerKey,
+      hasProvidedKey: Boolean(userApiKey),
+      modelsCount: 0,
+      models: []
+    });
+  }
+
+  const effectiveApiKey = userApiKey || (hasServerKey ? (process.env.LITELLM_API_KEY as string).trim() : "");
+
   const headers: Record<string, string> = {
+    "Accept": "application/json",
     "User-Agent": "aistudio-hugo-builder"
   };
-  if (apiKey) {
-    headers["Authorization"] = `Bearer ${apiKey}`;
+  if (effectiveApiKey) {
+    headers["Authorization"] = `Bearer ${effectiveApiKey}`;
   }
 
-  const modelsUrl = endpoint.endsWith("/v1") ? `${endpoint}/models` : `${endpoint}/v1/models`;
-  const fallbackModelsUrl = endpoint.endsWith("/v1") ? `${endpoint.replace(/\/v1$/, "")}/models` : `${endpoint}/models`;
+  const scanUrls = buildLiteLLMModelScanUrls(endpoint);
+  let lastError = "Connection refused to LiteLLM Proxy";
 
-  try {
-    let modelsRes = await fetch(modelsUrl, {
-      headers,
-      signal: AbortSignal.timeout(4000)
-    });
-
-    if (!modelsRes.ok && modelsRes.status === 404) {
-      modelsRes = await fetch(fallbackModelsUrl, {
+  for (let i = 0; i < scanUrls.length; i++) {
+    const scanUrl = scanUrls[i];
+    try {
+      const modelsRes = await fetch(scanUrl, {
         headers,
-        signal: AbortSignal.timeout(4000)
+        signal: AbortSignal.timeout(10000)
       });
-    }
 
-    if (modelsRes.ok) {
-      const data: any = await modelsRes.json();
-      let models: string[] = [];
-      if (Array.isArray(data.data)) {
-        models = data.data.map((m: any) => m.id || m.name || m.model || String(m)).filter(Boolean);
-      } else if (Array.isArray(data.models)) {
-        models = data.models.map((m: any) => m.id || m.name || m.model || String(m)).filter(Boolean);
-      } else if (Array.isArray(data)) {
-        models = data.map((m: any) => m.id || m.name || String(m)).filter(Boolean);
+      const contentType = modelsRes.headers.get("content-type") || "";
+      const rawBody = await modelsRes.text();
+
+      if (modelsRes.ok) {
+        let data: any;
+        try {
+          data = JSON.parse(rawBody);
+        } catch {
+          const isHtml = contentType.includes("text/html") || rawBody.trim().startsWith("<");
+          lastError = isHtml
+            ? `Proxy at ${scanUrl} returned HTML (${modelsRes.status}) instead of JSON — check reverse proxy / auth portal`
+            : `Proxy at ${scanUrl} returned invalid JSON (${contentType || "unknown"})`;
+          continue;
+        }
+
+        const deduplicatedModels = extractLiteLLMModelsFromPayload(data);
+        return res.json({
+          success: true,
+          reachable: true,
+          endpoint,
+          serverEndpoint,
+          hasServerKey,
+          hasProvidedKey: Boolean(userApiKey),
+          modelsCount: deduplicatedModels.length,
+          models: deduplicatedModels
+        });
       }
 
-      const deduplicatedModels = Array.from(new Set<string>(models)).sort((a, b) => a.localeCompare(b));
+      let detail = "";
+      try {
+        const parsedErr = JSON.parse(rawBody);
+        detail = String(parsedErr?.error?.message || parsedErr?.detail || parsedErr?.message || "").trim();
+      } catch {
+        if (rawBody && !contentType.includes("text/html") && !rawBody.trim().startsWith("<")) {
+          detail = rawBody.trim().slice(0, 180);
+        }
+      }
 
-      return res.json({
-        success: true,
-        reachable: true,
-        endpoint,
-        hasServerKey,
-        hasProvidedKey: Boolean(apiKey),
-        modelsCount: deduplicatedModels.length,
-        models: deduplicatedModels
-      });
+      lastError = `HTTP ${modelsRes.status} ${modelsRes.statusText}${detail ? `: ${detail}` : ""}`;
+
+      // Only continue to alternative endpoints on 404/405 route mismatch
+      if (modelsRes.status !== 404 && modelsRes.status !== 405) {
+        break;
+      }
+    } catch (err: any) {
+      lastError = formatProxyFetchError(err, scanUrl);
+      break;
     }
-
-    return res.json({
-      success: true,
-      reachable: false,
-      endpoint,
-      hasServerKey,
-      hasProvidedKey: Boolean(apiKey),
-      error: `LiteLLM Proxy returned status ${modelsRes.status}: ${modelsRes.statusText}`
-    });
-  } catch (err: any) {
-    return res.json({
-      success: true,
-      reachable: false,
-      endpoint,
-      hasServerKey,
-      hasProvidedKey: Boolean(apiKey),
-      error: err.message || "Connection refused to LiteLLM Proxy"
-    });
   }
+
+  return res.json({
+    success: true,
+    reachable: false,
+    endpoint,
+    serverEndpoint,
+    hasServerKey,
+    hasProvidedKey: Boolean(userApiKey),
+    error: lastError
+  });
 });
 
 // Check Groq status and scan live models from Groq API
