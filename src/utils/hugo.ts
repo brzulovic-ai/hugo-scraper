@@ -74,20 +74,11 @@ export interface SupportedLanguage {
 
 export const SUPPORTED_LANGUAGES: SupportedLanguage[] = [
   {
-    id: "both",
-    label: "French & English (Bilingual / Bilingue)",
-    shortLabel: "Both (FR & EN)",
-    flag: "🇫🇷🇬🇧",
-    default: true,
-    isBilingual: true,
-    instructions: "Generate dual-language bilingual content with parallel sections in French and English.",
-    description: "Generates dual-language French & English content with bilingual frontmatter and parallel sections."
-  },
-  {
     id: "french",
     label: "French (Français)",
     shortLabel: "Français",
     flag: "🇫🇷",
+    default: true,
     isBilingual: false,
     instructions: "Generate the post entirely in high-quality, fluent French (Français).",
     description: "Generates the post entirely in high-quality, fluent French."
@@ -100,18 +91,27 @@ export const SUPPORTED_LANGUAGES: SupportedLanguage[] = [
     isBilingual: false,
     instructions: "Generate the post entirely in fluent, standard English.",
     description: "Generates the post entirely in English."
+  },
+  {
+    id: "both",
+    label: "French & English (Generates _fr & _en)",
+    shortLabel: "Both (_fr & _en)",
+    flag: "🇫🇷🇬🇧",
+    isBilingual: true,
+    instructions: "Generate two complete editions in French (_fr) and English (_en).",
+    description: "Generates two separate posts and transcripts in French (_fr) and English (_en)."
   }
 ];
 
-export function getLanguageConfig(langId: string = "both"): SupportedLanguage {
-  const lower = (langId || "").toLowerCase();
-  if (lower.includes("fr") && !lower.includes("both") && !lower.includes("biling")) {
-    return SUPPORTED_LANGUAGES[1];
-  }
-  if (lower.includes("en") && !lower.includes("both") && !lower.includes("biling")) {
+export function getLanguageConfig(langId: string = "french"): SupportedLanguage {
+  const lower = (langId || "").toLowerCase().trim();
+  if (lower === "both" || lower.includes("both") || lower.includes("biling")) {
     return SUPPORTED_LANGUAGES[2];
   }
-  return SUPPORTED_LANGUAGES[0]; // default both
+  if (lower.includes("en") && !lower.includes("fr")) {
+    return SUPPORTED_LANGUAGES[1];
+  }
+  return SUPPORTED_LANGUAGES[0]; // default french
 }
 
 /**

@@ -187,12 +187,10 @@ export default function App() {
   const [options, setOptions] = useState<GenerationOptions>({
     author: "Personal Blog",
     tone: "informative",
-    language: "both",
-    customCategories: "",
-    customTags: "",
     provider: "gemini",
     model: "gemini-flash-lite-latest",
     remoteCapability: "google-free",
+    language: "french",
     includeTranscript: true,
     youtubeApiKey: "",
     ollamaBaseUrl: "http://localhost:11434",
@@ -203,6 +201,7 @@ export default function App() {
   });
 
   const [activePost, setActivePost] = useState<HugoPost | null>(null);
+  const [bilingualEditions, setBilingualEditions] = useState<HugoPost[]>([]);
   const [editorMarkdown, setEditorMarkdown] = useState("");
   const [editorFullFile, setEditorFullFile] = useState("");
   const [translating, setTranslating] = useState(false);
@@ -509,21 +508,30 @@ export default function App() {
         throw new Error(resJson.error || "An error occurred while generating the Hugo post.");
       }
 
-      const postData: HugoPost = resJson.data;
-      setActivePost(postData);
+      const primaryPost: HugoPost = resJson.data;
+      const returnedPosts: HugoPost[] =
+        Array.isArray(primaryPost.generatedPosts) && primaryPost.generatedPosts.length > 0
+          ? primaryPost.generatedPosts
+          : [primaryPost];
 
-      // Add to history
-      const newHistoryItem: HistoryItem = {
+      setActivePost(returnedPosts[0]);
+      setBilingualEditions(returnedPosts.length > 1 ? returnedPosts : []);
+
+      // Add generated post(s) to history
+      const newItems: HistoryItem[] = returnedPosts.map((p) => ({
         id: Math.random().toString(36).substring(2, 9),
         timestamp: Date.now(),
         url: targetUrl.trim(),
-        post: postData,
+        post: p,
         options: { ...currentOptions }
-      };
+      }));
 
+      const newSlugSet = new Set(returnedPosts.map((p) => p.suggestedSlug));
       setHistory(prevHistory => {
-        const filtered = prevHistory.filter(item => item.url !== targetUrl.trim());
-        const updated = [newHistoryItem, ...filtered].slice(0, 15);
+        const filtered = prevHistory.filter(
+          item => !(item.url === targetUrl.trim() && (returnedPosts.length > 1 || newSlugSet.has(item.post?.suggestedSlug)))
+        );
+        const updated = [...newItems, ...filtered].slice(0, 15);
         localStorage.setItem("hugo_generator_history", JSON.stringify(updated));
         return updated;
       });
@@ -592,7 +600,7 @@ export default function App() {
         const initialOptions: GenerationOptions = {
           author: authorParam || profile?.author || "Personal Blog",
           tone: toneParam || profile?.tone || "informative",
-          language: langParam || profile?.language || "both",
+          language: langParam || profile?.language || "french",
           customCategories: params.get("categories") || profile?.customCategories || "",
           customTags: params.get("tags") || profile?.customTags || "",
           provider: inferredProvider,
@@ -648,10 +656,13 @@ export default function App() {
         hugoFullFile: updatedFullFile
       };
       setActivePost(updatedPost);
+      setBilingualEditions(prev =>
+        prev.map(ed => (ed.suggestedSlug === updatedPost.suggestedSlug ? updatedPost : ed))
+      );
 
       // Also update history item
       const updatedHistory = history.map(item => {
-        if (item.post.originalUrl === activePost.originalUrl) {
+        if (item.post.originalUrl === activePost.originalUrl && item.post.suggestedSlug === activePost.suggestedSlug) {
           return { ...item, post: updatedPost };
         }
         return item;
@@ -664,12 +675,15 @@ export default function App() {
   // Synchronize changes made by the MetadataEditor form
   const handleMetadataChange = (updatedPost: HugoPost) => {
     setActivePost(updatedPost);
+    setBilingualEditions(prev =>
+      prev.map(ed => (ed.suggestedSlug === updatedPost.suggestedSlug ? updatedPost : ed))
+    );
     setEditorMarkdown(updatedPost.markdownContent);
     setEditorFullFile(updatedPost.hugoFullFile);
 
     // Update in history list
     const updatedHistory = history.map(item => {
-      if (item.post.originalUrl === updatedPost.originalUrl) {
+      if (item.post.originalUrl === updatedPost.originalUrl && item.post.suggestedSlug === updatedPost.suggestedSlug) {
         return { ...item, post: updatedPost };
       }
       return item;
@@ -872,7 +886,7 @@ export default function App() {
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!url.trim()) return;
-    if (!options.model.trim()) {
+    if (options.remoteCapability !== "transcript-only" && !options.model.trim()) {
       setError(`Please scan models or enter a custom model ID for ${selectedProvider.toUpperCase()} before generating.`);
       return;
     }
@@ -882,6 +896,10 @@ export default function App() {
   // History operations
   const handleSelectHistoryItem = (item: HistoryItem) => {
     setActivePost(item.post);
+    const matchingSiblings = history
+      .filter((h) => h.url === item.url && (h.post.suggestedSlug.endsWith("_fr") || h.post.suggestedSlug.endsWith("_en")))
+      .map((h) => h.post);
+    setBilingualEditions(matchingSiblings.length > 1 ? matchingSiblings : []);
     setOptions(item.options);
     setError(null);
   };
@@ -892,8 +910,14 @@ export default function App() {
     localStorage.setItem("hugo_generator_history", JSON.stringify(updated));
     
     const itemToDelete = history.find(item => item.id === id);
-    if (itemToDelete && activePost && itemToDelete.post.originalUrl === activePost.originalUrl) {
+    if (
+      itemToDelete &&
+      activePost &&
+      itemToDelete.post.originalUrl === activePost.originalUrl &&
+      itemToDelete.post.suggestedSlug === activePost.suggestedSlug
+    ) {
       setActivePost(null);
+      setBilingualEditions([]);
     }
   };
 
@@ -902,6 +926,7 @@ export default function App() {
       setHistory([]);
       localStorage.removeItem("hugo_generator_history");
       setActivePost(null);
+      setBilingualEditions([]);
     }
   };
 
@@ -929,7 +954,12 @@ export default function App() {
       .replace(/[^a-z0-9_-]/g, "-")
       .replace(/-+/g, "-")
       .replace(/^-|-$/g, "") || "hugo-post";
-    const fileName = activePost.transcriptFileName || `${cleanSlug}._ts`;
+    const defaultTsFileName = cleanSlug.endsWith("_fr")
+      ? `${cleanSlug.replace(/_fr$/, "")}._fr_ts`
+      : cleanSlug.endsWith("_en")
+      ? `${cleanSlug.replace(/_en$/, "")}._en_ts`
+      : `${cleanSlug}._ts`;
+    const fileName = activePost.transcriptFileName || defaultTsFileName;
 
     if (activePost.savedTranscriptPath) {
       const element = document.createElement("a");
@@ -1546,6 +1576,7 @@ export default function App() {
                       <option value="google-free">🌐 Smart Direct + Fallback Proxy</option>
                       <option value="reader-proxy">🛡️ Remote Reader Proxy (Jina AI)</option>
                       <option value="direct">⚡ Strict Direct DOM Scraping</option>
+                      <option value="transcript-only">📝 Transcript Only (No AI Rewrite)</option>
                     </select>
                   </div>
 
@@ -1557,29 +1588,16 @@ export default function App() {
                         <span>Generation Language</span>
                       </span>
                       <span className="text-[10px] text-indigo-700 font-bold bg-indigo-50 px-1.5 py-0.2 rounded font-mono">
-                        Default: Both (Bilingual)
+                        Default: Français (FR)
                       </span>
                     </label>
                     <div className="grid grid-cols-3 gap-2">
                       <button
                         type="button"
-                        onClick={() => setOptions({ ...options, language: "both" })}
-                        disabled={loading}
-                        className={`py-2 px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all border ${
-                          options.language === "both" || !options.language
-                            ? "bg-indigo-50 border-indigo-300 text-indigo-900 shadow-2xs font-bold ring-2 ring-indigo-500/20"
-                            : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                        }`}
-                      >
-                        <span>🌐</span>
-                        <span className="truncate">Both (FR &amp; EN)</span>
-                      </button>
-                      <button
-                        type="button"
                         onClick={() => setOptions({ ...options, language: "french" })}
                         disabled={loading}
                         className={`py-2 px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all border ${
-                          options.language === "french"
+                          options.language === "french" || !options.language
                             ? "bg-indigo-50 border-indigo-300 text-indigo-900 shadow-2xs font-bold ring-2 ring-indigo-500/20"
                             : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
                         }`}
@@ -1599,6 +1617,20 @@ export default function App() {
                       >
                         <span>🇬🇧</span>
                         <span className="truncate">English</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOptions({ ...options, language: "both" })}
+                        disabled={loading}
+                        className={`py-2 px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all border ${
+                          options.language === "both"
+                            ? "bg-indigo-50 border-indigo-300 text-indigo-900 shadow-2xs font-bold ring-2 ring-indigo-500/20"
+                            : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                        }`}
+                        title="Generates separate _fr and _en Markdown & transcript files"
+                      >
+                        <span>🌐</span>
+                        <span className="truncate">Both (_fr &amp; _en)</span>
                       </button>
                     </div>
                   </div>
@@ -2060,9 +2092,9 @@ export default function App() {
                               onChange={(e) => setOptions({ ...options, language: e.target.value })}
                               className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none bg-white font-medium"
                             >
-                              <option value="both">🌐 Both (French &amp; English Bilingual - Default)</option>
-                              <option value="french">🇫🇷 French (Français)</option>
+                              <option value="french">🇫🇷 French (Français - Default)</option>
                               <option value="english">🇬🇧 English</option>
+                              <option value="both">🌐 Both (Generates _fr &amp; _en files)</option>
                               <option value="Spanish">🇪🇸 Spanish (Español)</option>
                               <option value="German">🇩🇪 German (Deutsch)</option>
                               <option value="Portuguese">🇵🇹 Portuguese (Português)</option>
@@ -2177,14 +2209,19 @@ export default function App() {
                 </AnimatePresence>
 
                 {/* Scrape Action trigger */}
-                {selectedProvider !== "gemini" && !options.model.trim() && (
+                {options.remoteCapability === "transcript-only" && (
+                  <p className="text-[11px] font-medium text-indigo-800 bg-indigo-50 border border-indigo-200/70 rounded-lg px-3 py-1.5">
+                    <strong>Transcript Only mode:</strong> Extracts the raw transcript directly into <code className="font-mono">.md</code> and <code className="font-mono">._ts</code> without AI rewriting.
+                  </p>
+                )}
+                {options.remoteCapability !== "transcript-only" && selectedProvider !== "gemini" && !options.model.trim() && (
                   <p className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200/70 rounded-lg px-3 py-1.5">
                     No {selectedProvider.toUpperCase()} model selected yet. Click <strong>Scan Models</strong> or choose Custom Model above.
                   </p>
                 )}
                 <button
                   type="submit"
-                  disabled={loading || !url.trim() || !options.model.trim()}
+                  disabled={loading || !url.trim() || (options.remoteCapability !== "transcript-only" && !options.model.trim())}
                   className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white disabled:bg-indigo-400 font-semibold rounded-xl shadow-md shadow-indigo-600/10 hover:shadow-indigo-600/20 active:scale-[0.99] transition-all flex items-center justify-center gap-2 text-sm cursor-pointer disabled:cursor-not-allowed"
                 >
                   {loading ? (
@@ -2239,7 +2276,9 @@ export default function App() {
                   <div className="flex items-center gap-2 p-2.5 bg-slate-800/40 rounded-xl border border-slate-800/40">
                     <HelpCircle size={15} className="text-slate-400 shrink-0" />
                     <p className="text-[11px] text-slate-400 leading-normal">
-                      Extracting core content via {options.remoteCapability === "reader-proxy" ? "Remote Reader Proxy" : "Direct Cheerio scraper"} and structuring with Google AI.
+                      {options.remoteCapability === "transcript-only"
+                        ? "Extracting raw transcript / content directly (Transcript Only mode, no AI rewrite)."
+                        : `Extracting core content via ${options.remoteCapability === "reader-proxy" ? "Remote Reader Proxy" : "Direct Cheerio scraper"} and structuring with AI.`}
                     </p>
                   </div>
                 </motion.div>
@@ -2271,7 +2310,7 @@ export default function App() {
             <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6">
               <RecentPosts
                 items={history}
-                activeId={activePost ? activePost.originalUrl : null}
+                activeId={activePost ? activePost.suggestedSlug : null}
                 onSelect={handleSelectHistoryItem}
                 onDelete={handleDeleteHistoryItem}
                 onClearAll={handleClearHistory}
@@ -2317,12 +2356,15 @@ export default function App() {
               ) : (
                 <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
                   {generatedFiles.map((file) => {
-                    const extBadge =
-                      file.type === "transcript"
-                        ? "._ts"
-                        : file.type === "og-image"
-                        ? ".svg"
-                        : ".md";
+                    const extBadge = file.fileName.endsWith("._en_ts")
+                      ? "._en_ts"
+                      : file.fileName.endsWith("._fr_ts")
+                      ? "._fr_ts"
+                      : file.type === "transcript"
+                      ? "._ts"
+                      : file.type === "og-image"
+                      ? ".svg"
+                      : ".md";
                     const badgeClasses =
                       file.type === "transcript"
                         ? "bg-amber-50 text-amber-800 border-amber-200"
@@ -2375,13 +2417,49 @@ export default function App() {
             <AnimatePresence mode="wait">
               {activePost ? (
                 <motion.div
-                  key={activePost.originalUrl}
+                  key={activePost.suggestedSlug || activePost.originalUrl}
                   initial={{ opacity: 0, y: 15 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: 15 }}
                   transition={{ duration: 0.3 }}
                   className="space-y-6"
                 >
+                  {/* Dual Language Edition Switcher when Both (_fr & _en) were generated */}
+                  {bilingualEditions.length > 1 && (
+                    <div className="bg-white rounded-2xl border border-indigo-200/80 shadow-sm p-3 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                        <Languages size={14} className="text-indigo-600" />
+                        <span>Generated Editions (_fr &amp; _en):</span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {bilingualEditions.map((edition) => {
+                          const isSelected = activePost.suggestedSlug === edition.suggestedSlug;
+                          const isFr = edition.suggestedSlug.endsWith("_fr") || edition.language === "french";
+                          return (
+                            <button
+                              key={edition.suggestedSlug}
+                              type="button"
+                              onClick={() => setActivePost(edition)}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer border ${
+                                isSelected
+                                  ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                                  : "bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200"
+                              }`}
+                            >
+                              <span>{isFr ? "🇫🇷" : "🇬🇧"}</span>
+                              <span className="font-mono">{edition.suggestedSlug}.md</span>
+                              {edition.transcriptFileName && (
+                                <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded ${isSelected ? "bg-indigo-500 text-indigo-50" : "bg-amber-100 text-amber-800"}`}>
+                                  +{edition.transcriptFileName.split(".").pop()}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Generated Post Header Metadata details */}
                   <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-4">
                     <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
@@ -2410,7 +2488,12 @@ export default function App() {
                           </span>
                           {activePost.modelUsed && (
                             <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded flex items-center gap-1 border border-slate-200 bg-slate-50 text-slate-800">
-                              {options.provider === "litellm" ? (
+                              {activePost.modelUsed === "transcript-only" ? (
+                                <>
+                                  <FileText size={10} className="text-indigo-600" />
+                                  <span className="text-indigo-900 font-semibold">Transcript Only</span>
+                                </>
+                              ) : options.provider === "litellm" ? (
                                 <>
                                   <Network size={10} className="text-sky-600" />
                                   <span className="text-sky-900 font-semibold">LiteLLM: {activePost.modelUsed}</span>
@@ -2595,10 +2678,16 @@ export default function App() {
                             type="button"
                             onClick={handleDownloadTranscriptFile}
                             className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all cursor-pointer"
-                            title="Download companion full transcript file (._ts)"
+                            title={`Download companion full transcript file (${activePost.transcriptFileName || "._ts"})`}
                           >
                             <Download size={14} className="text-amber-700" />
-                            <span className="font-mono text-[11px]">._ts</span>
+                            <span className="font-mono text-[11px]">
+                              {activePost.transcriptFileName?.endsWith("._fr_ts")
+                                ? "._fr_ts"
+                                : activePost.transcriptFileName?.endsWith("._en_ts")
+                                ? "._en_ts"
+                                : "._ts"}
+                            </span>
                           </button>
                         )}
                       </div>

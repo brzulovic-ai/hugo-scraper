@@ -32,7 +32,7 @@ export function saveUserProfile(options: GenerationOptions): UserSettingsProfile
     savedAt: Date.now(),
     author: options.author || "Personal Blog",
     tone: options.tone || "informative",
-    language: options.language || "both",
+    language: options.language || "french",
     customCategories: options.customCategories || "",
     customTags: options.customTags || "",
     provider: (options.provider as "gemini" | "groq" | "ollama" | "litellm") || "gemini",

@@ -269,7 +269,7 @@ export function formatFullTranscriptSection(
 
   if (!cleaned) return "";
 
-  const lang = (options.language || "both").toLowerCase();
+  const lang = (options.language || "french").toLowerCase();
   let heading = "## Full Video Transcript / Transcription complète";
   if (lang.includes("fr") && !lang.includes("both") && !lang.includes("biling")) {
     heading = "## Transcription complète de la vidéo";

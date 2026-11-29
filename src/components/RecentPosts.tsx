@@ -58,10 +58,22 @@ export default function RecentPosts({
 
       <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
         {items.map((item) => {
-          const isActive = activeId === item.id || (activeId && item.post && activeId === item.post.originalUrl);
+          const isActive =
+            activeId === item.post?.suggestedSlug ||
+            activeId === item.id ||
+            (activeId && item.post && activeId === item.post.originalUrl);
+          const langBadge = item.post?.suggestedSlug?.endsWith("_fr")
+            ? "FR (_fr)"
+            : item.post?.suggestedSlug?.endsWith("_en")
+            ? "EN (_en)"
+            : item.post?.language === "french"
+            ? "FR"
+            : item.post?.language === "english"
+            ? "EN"
+            : null;
           return (
             <div
-              key={item.id}
+              key={`${item.id}-${item.post?.suggestedSlug || ""}`}
               className={`group relative flex items-start gap-3 p-3 rounded-xl border text-left transition-all cursor-pointer ${
                 isActive
                   ? "bg-indigo-50/70 border-indigo-200 shadow-sm"
@@ -71,6 +83,11 @@ export default function RecentPosts({
             >
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-1.5 mb-1 flex-wrap">
+                  {langBadge && (
+                    <span className="text-[9px] font-mono text-indigo-700 font-bold bg-indigo-50 border border-indigo-200/70 px-1.5 py-0.5 rounded">
+                      {langBadge}
+                    </span>
+                  )}
                   {item.post?.isYouTube && (
                     <span className="text-[9px] font-mono text-red-600 font-bold bg-red-50 px-1.5 py-0.5 rounded flex items-center gap-0.5">
                       <Youtube size={10} className="fill-red-600" />

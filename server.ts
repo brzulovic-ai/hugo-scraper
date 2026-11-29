@@ -8,10 +8,13 @@ import { generateOgImageSvg, generateOgImagePath } from "./src/utils/ogImage";
 import { linkifyYouTubeTimestampsInMarkdown, formatFullTranscriptSection } from "./src/utils/youtube";
 import {
   sanitizeSlugForFilename,
+  stripLanguageSuffix,
+  applyLanguageSlugSuffix,
   getMarkdownFileName,
   getTranscriptFileName,
   resolveConstrainedGeneratedPath,
   GeneratedFileType,
+  LanguageFileSuffix,
 } from "./src/utils/generatedFiles";
 
 // Load environment variables
@@ -1085,8 +1088,12 @@ function getGeneratedDirs(): string[] {
 }
 
 // Helper to save Hugo markdown file to /app/generated and local generated directories
-export function saveHugoPostToFile(suggestedSlug: string, hugoFullFile: string): { paths: string[]; primaryPath: string } {
-  const fileName = getMarkdownFileName(suggestedSlug);
+export function saveHugoPostToFile(
+  suggestedSlug: string,
+  hugoFullFile: string,
+  langSuffix?: LanguageFileSuffix
+): { paths: string[]; primaryPath: string; fileName: string } {
+  const fileName = getMarkdownFileName(suggestedSlug, langSuffix);
   const savedPaths: string[] = [];
 
   for (const dir of getGeneratedDirs()) {
@@ -1104,15 +1111,16 @@ export function saveHugoPostToFile(suggestedSlug: string, hugoFullFile: string):
   }
 
   const primaryPath = savedPaths.find((p) => p.startsWith("/app/generated")) || savedPaths[0] || `/app/generated/${fileName}`;
-  return { paths: savedPaths, primaryPath };
+  return { paths: savedPaths, primaryPath, fileName };
 }
 
-// Helper to save full transcript file with ._ts extension next to the scraped Hugo markdown file
+// Helper to save full transcript file with ._ts / ._en_ts / ._fr_ts extension next to the scraped Hugo markdown file
 export function saveTranscriptToFile(
   suggestedSlug: string,
-  transcriptContent: string
+  transcriptContent: string,
+  langSuffix?: LanguageFileSuffix
 ): { paths: string[]; primaryPath: string; fileName: string } {
-  const fileName = getTranscriptFileName(suggestedSlug);
+  const fileName = getTranscriptFileName(suggestedSlug, langSuffix);
   const savedPaths: string[] = [];
 
   for (const dir of getGeneratedDirs()) {
@@ -1175,9 +1183,9 @@ export function computeReadingMetrics(markdown: string): { words: number; readin
   return { words, readingTime };
 }
 
-function getLanguagePromptRules(language: string = "both"): string {
+function getLanguagePromptRules(language: string = "french"): string {
   const langLower = (language || "").toLowerCase().trim();
-  if (langLower === "both" || langLower.includes("both") || langLower.includes("biling") || !language) {
+  if (langLower === "both" || langLower.includes("both") || langLower.includes("biling")) {
     return `- PRIMARY LANGUAGE FORMAT: BILINGUAL (French & English / Bilingue).
 - Front Matter:
   * title: Bilingual title format (e.g., "Titre en Français / English Title").
@@ -1188,12 +1196,15 @@ function getLanguagePromptRules(language: string = "both"): string {
     2. Second: "## 🇬🇧 English Version" (Full, authoritative, engaging technical post in English with takeaways, insights, code snippets, and shortcodes).
   * Shortcodes (YouTube, Instagram, TikTok) and code snippets must be cleanly formatted and integrated in both versions.
 - Summary: 1-2 sentences summarizing the article in French and English.`;
-  } else if (langLower === "french" || langLower === "français" || langLower === "fr") {
+  } else if (langLower === "english" || langLower === "en" || langLower.startsWith("eng")) {
+    return `- PRIMARY LANGUAGE FORMAT: ENGLISH.
+- Format all content (title, description, headings, body text, takeaways, summary) strictly in high-quality, engaging English.`;
+  } else if (!langLower || langLower === "french" || langLower === "français" || langLower === "fr") {
     return `- PRIMARY LANGUAGE FORMAT: FRENCH (Français).
 - Format all content (title, description, headings, body text, takeaways, summary) strictly in natural, professional, fluent French.`;
   } else {
-    return `- PRIMARY LANGUAGE FORMAT: ENGLISH.
-- Format all content (title, description, headings, body text, takeaways, summary) strictly in high-quality, engaging English.`;
+    return `- PRIMARY LANGUAGE FORMAT: ${language.toUpperCase()}.
+- Format all content (title, description, headings, body text, takeaways, summary) strictly in fluent, natural ${language}.`;
   }
 }
 
@@ -1407,60 +1418,119 @@ async function executeModelCompletion(params: {
   };
 }
 
-// Common generation function for POST and GET
-async function handleScrapeAndGenerate(params: {
-  url: string;
-  author?: string;
-  tone?: string;
-  language?: string;
+// Build a single Hugo post (supports both AI generation and transcript-only mode)
+async function buildGeneratedPostForLanguage(params: {
+  scrapedData: ScrapedResult;
+  author: string;
+  tone: string;
+  language: string;
+  langSuffix?: LanguageFileSuffix;
+  forcedBaseSlug?: string;
   customCategories?: string;
   customTags?: string;
   provider?: "gemini" | "groq" | "ollama" | "litellm";
   model?: string;
-  remoteCapability?: string;
-  includeTranscript?: boolean;
-  youtubeApiKey?: string;
+  remoteCapability: string;
+  includeTranscript: boolean;
   ollamaBaseUrl?: string;
   ollamaApiKey?: string;
   groqApiKey?: string;
   litellmBaseUrl?: string;
   litellmApiKey?: string;
 }) {
-  const { 
-    url, 
-    author = "Personal Blog", 
-    tone = "informative", 
-    language = "both", 
-    customCategories, 
+  const {
+    scrapedData,
+    author,
+    tone,
+    language,
+    langSuffix,
+    forcedBaseSlug,
+    customCategories,
     customTags,
     provider,
     model = "gemini-flash-lite-latest",
-    remoteCapability = "google-free",
-    includeTranscript = true,
-    youtubeApiKey,
+    remoteCapability,
+    includeTranscript,
     ollamaBaseUrl,
     ollamaApiKey,
     groqApiKey,
     litellmBaseUrl,
-    litellmApiKey
+    litellmApiKey,
   } = params;
 
-  if (!url) {
-    throw new Error("URL parameter is required");
-  }
-
-  // 1. Scrape the URL using chosen remote capability
-  const scrapedData = await scrapeUrl(url, remoteCapability, youtubeApiKey);
   const currentDate = new Date().toISOString();
   const effectiveAuthor = author && author !== "Personal Blog" ? author : (scrapedData.author || author || "Personal Blog");
-  const langRule = getLanguagePromptRules(language);
+  const isTranscriptOnly = remoteCapability === "transcript-only";
 
-  // 2. Formulate prompt based on content type (Article, YouTube Video, Instagram Reel, TikTok)
-  let systemInstruction = "";
-  let userPrompt = "";
+  // Clean raw transcript (without redundant internal prompt header)
+  const cleanRawTranscript = (
+    scrapedData.rawTranscript ||
+    (scrapedData.isYouTube || isTranscriptOnly ? scrapedData.scrapedContent : "") ||
+    ""
+  )
+    .replace(/^\[YouTube Video Description & Chapters\]:[\s\S]*?(?=\[YouTube Video Transcript with Timestamps\]:)/i, "")
+    .replace(/^\[YouTube Video Transcript with Timestamps\]:\s*/i, "")
+    .trim();
 
-  if (scrapedData.isYouTube && scrapedData.videoId) {
-    systemInstruction = `You are an elite developer, tech educator, and expert in Hugo static site generation. 
+  let title = scrapedData.title || "Untitled Hugo Post";
+  let rawSlugSource = forcedBaseSlug || title;
+  let categories: string[] = customCategories
+    ? customCategories.split(",").map((s) => s.trim()).filter(Boolean)
+    : ["Transcripts"];
+  let tags: string[] = customTags
+    ? customTags.split(",").map((s) => s.trim()).filter(Boolean)
+    : ["transcript"];
+  let description = scrapedData.metaDescription || title;
+  let markdownContent = "";
+  let summary = "";
+  let actualModelUsed = "transcript-only";
+  let effectiveProvider: "gemini" | "groq" | "ollama" | "litellm" = provider || "gemini";
+  let hugoFrontMatter = "";
+
+  if (isTranscriptOnly) {
+    const isFrench = (language || "french").toLowerCase().startsWith("fr");
+    const shortcodeBlock = scrapedData.isYouTube && scrapedData.videoId
+      ? `{{< youtube ${scrapedData.videoId} >}}\n\n`
+      : scrapedData.isInstagram && scrapedData.instagramShortcode
+      ? `{{< instagram ${scrapedData.instagramShortcode} >}}\n\n`
+      : scrapedData.isTikTok
+      ? `${
+          scrapedData.tiktokVideoId
+            ? `{{< tiktok ${scrapedData.tiktokVideoId} >}}`
+            : scrapedData.tiktokUsername
+            ? `{{< tiktok user="${scrapedData.tiktokUsername}" >}}`
+            : `{{< tiktok url="${scrapedData.url}" >}}`
+        }\n\n`
+      : "";
+
+    const formattedTranscript = cleanRawTranscript
+      ? formatFullTranscriptSection(cleanRawTranscript, {
+          language,
+          youtubeVideoId: scrapedData.isYouTube ? scrapedData.videoId : undefined,
+        })
+      : "";
+
+    markdownContent = `${shortcodeBlock}${
+      formattedTranscript ||
+      (isFrench ? `## Contenu extrait\n\n${scrapedData.scrapedContent}` : `## Extracted Content\n\n${scrapedData.scrapedContent}`)
+    }`;
+
+    if (scrapedData.isYouTube && !tags.includes("youtube")) tags.push("youtube");
+    if (scrapedData.isInstagram && !tags.includes("instagram")) tags.push("instagram");
+    if (scrapedData.isTikTok && !tags.includes("tiktok")) tags.push("tiktok");
+    tags.push(isFrench ? "french" : "english");
+
+    description = (scrapedData.metaDescription || `${isFrench ? "Transcription complète de" : "Full transcript for"} ${title}`).slice(0, 200);
+    summary = isFrench
+      ? `Transcription brute extraite directement depuis ${scrapedData.url} (mode Transcript Only).`
+      : `Raw transcript extracted directly from ${scrapedData.url} (Transcript Only mode).`;
+  } else {
+    const langRule = getLanguagePromptRules(language);
+    let systemInstruction = "";
+    let userPrompt = "";
+
+    if (scrapedData.isYouTube && scrapedData.videoId) {
+      systemInstruction = `You are an elite developer, tech educator, and expert in Hugo static site generation. 
 Your task is to take a YouTube video transcript with timestamps, metadata, and speaker details, and transform it into a comprehensive, authoritative Hugo blog post in Markdown format.
 
 Follow these strict rules:
@@ -1489,7 +1559,7 @@ ${langRule}
 - Ensure headers in markdownContent are H2/H3 (using ## or ###) - DO NOT include H1 (#) as the title is handled by the Hugo template.
 - The response must be a single, JSON object conforming strictly to the requested schema.`;
 
-    userPrompt = `Please analyze the following YouTube video transcript and convert it into an authoritative Hugo blog post with the {{< youtube ${scrapedData.videoId} >}} shortcode and timestamped takeaways:
+      userPrompt = `Please analyze the following YouTube video transcript and convert it into an authoritative Hugo blog post with the {{< youtube ${scrapedData.videoId} >}} shortcode and timestamped takeaways:
 
 Video Title: ${scrapedData.title}
 Channel/Presenter: ${scrapedData.author || effectiveAuthor}
@@ -1499,8 +1569,8 @@ Thumbnail: ${scrapedData.thumbnailUrl}
 
 ${scrapedData.scrapedContent}
 `;
-  } else if (scrapedData.isInstagram && scrapedData.instagramShortcode) {
-    systemInstruction = `You are an elite developer, tech educator, and expert in Hugo static site generation. 
+    } else if (scrapedData.isInstagram && scrapedData.instagramShortcode) {
+      systemInstruction = `You are an elite developer, tech educator, and expert in Hugo static site generation. 
 Your task is to take an Instagram Reel / Video post (including caption, creator metadata, code snippets, hashtags, and visual demonstration context) and transform it into a comprehensive, authoritative Hugo blog post in Markdown format.
 
 Follow these strict rules:
@@ -1529,7 +1599,7 @@ ${langRule}
 - Ensure headers in markdownContent are H2/H3 (using ## or ###) - DO NOT include H1 (#).
 - The response must be a single, JSON object conforming strictly to the requested schema.`;
 
-    userPrompt = `Please analyze the following Instagram Reel/Post and convert it into an authoritative Hugo blog post with the {{< instagram ${scrapedData.instagramShortcode} >}} shortcode:
+      userPrompt = `Please analyze the following Instagram Reel/Post and convert it into an authoritative Hugo blog post with the {{< instagram ${scrapedData.instagramShortcode} >}} shortcode:
 
 Title/Hook: ${scrapedData.title}
 Creator: ${scrapedData.author || effectiveAuthor}
@@ -1538,12 +1608,12 @@ URL: ${scrapedData.url}
 
 ${scrapedData.scrapedContent}
 `;
-  } else if (scrapedData.isTikTok) {
-    const tiktokShortcode = scrapedData.tiktokVideoId 
-      ? `{{< tiktok ${scrapedData.tiktokVideoId} >}}` 
-      : (scrapedData.tiktokUsername ? `{{< tiktok user="${scrapedData.tiktokUsername}" >}}` : `{{< tiktok url="${scrapedData.url}" >}}`);
+    } else if (scrapedData.isTikTok) {
+      const tiktokShortcode = scrapedData.tiktokVideoId
+        ? `{{< tiktok ${scrapedData.tiktokVideoId} >}}`
+        : (scrapedData.tiktokUsername ? `{{< tiktok user="${scrapedData.tiktokUsername}" >}}` : `{{< tiktok url="${scrapedData.url}" >}}`);
 
-    systemInstruction = `You are an elite developer, tech educator, and expert in Hugo static site generation. 
+      systemInstruction = `You are an elite developer, tech educator, and expert in Hugo static site generation. 
 Your task is to take a TikTok video (including audio transcript, hook, description, and hashtags) and transform it into a comprehensive, authoritative Hugo blog post in Markdown format.
 
 Follow these strict rules:
@@ -1572,7 +1642,7 @@ ${langRule}
 - Ensure headers in markdownContent are H2/H3 (using ## or ###) - DO NOT include H1 (#).
 - The response must be a single, JSON object conforming strictly to the requested schema.`;
 
-    userPrompt = `Please analyze the following TikTok video details and convert it into an authoritative Hugo blog post with the ${tiktokShortcode} shortcode:
+      userPrompt = `Please analyze the following TikTok video details and convert it into an authoritative Hugo blog post with the ${tiktokShortcode} shortcode:
 
 Video Title: ${scrapedData.title}
 Creator: ${scrapedData.author || effectiveAuthor}
@@ -1581,8 +1651,8 @@ Video ID: ${scrapedData.tiktokVideoId || "N/A"}
 
 ${scrapedData.scrapedContent}
 `;
-  } else {
-    systemInstruction = `You are an elite developer, tech blogger, and expert in Hugo static site generation. 
+    } else {
+      systemInstruction = `You are an elite developer, tech blogger, and expert in Hugo static site generation. 
 Your task is to take the scraped raw text from a website and turn it into a beautiful, fully formatted, and authoritative Hugo blog post in Markdown format.
 
 Follow these strict rules:
@@ -1604,7 +1674,7 @@ ${langRule}
 - Make sure the body of the markdown is high quality, cohesive, and reads like a native article rather than just a dry summary.
 - The response must be a single, JSON object conforming strictly to the requested schema.`;
 
-    userPrompt = `Please analyze the following scraped web page content and convert it into a beautiful Hugo blog post:
+      userPrompt = `Please analyze the following scraped web page content and convert it into a beautiful Hugo blog post:
 
 URL: ${scrapedData.url}
 Scraped Page Title: ${scrapedData.title}
@@ -1614,79 +1684,71 @@ Scraped Content Block:
 """
 ${scrapedData.scrapedContent}
 """`;
-  }
-
-  // Execute AI model
-  const execution = await executeModelCompletion({
-    systemInstruction,
-    userPrompt,
-    provider,
-    model,
-    ollamaBaseUrl,
-    ollamaApiKey,
-    groqApiKey,
-    litellmBaseUrl,
-    litellmApiKey
-  });
-
-  const generatedJson = execution.generatedJson;
-  const actualModelUsed = execution.actualModelUsed;
-  const effectiveProvider = execution.effectiveProvider;
-
-  // Ensure all required fields exist with fallbacks
-  const title = generatedJson.title || scrapedData.title || "Untitled Hugo Post";
-  const suggestedSlug = (generatedJson.suggestedSlug || title)
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  const categories = Array.isArray(generatedJson.categories) ? generatedJson.categories : ["Technology"];
-  
-  // Ensure tags array exists AND contains the model name tag
-  let tags: string[] = Array.isArray(generatedJson.tags) ? [...generatedJson.tags] : ["tech", "blog", "guide"];
-  const cleanModelTag = actualModelUsed
-    .toLowerCase()
-    .replace(/[^a-z0-9_.:-]/g, "-")
-    .replace(/-+/g, "-");
-  if (cleanModelTag && !tags.some((t) => t.toLowerCase() === cleanModelTag)) {
-    tags.push(cleanModelTag);
-  }
-
-  const description = generatedJson.description || scrapedData.metaDescription || `Article summary on ${title}`;
-  let markdownContent = generatedJson.markdownContent || `# ${title}\n\n${scrapedData.scrapedContent}`;
-
-  // Ensure all timestamps in YouTube posts link directly to the video timestamp
-  if (scrapedData.isYouTube && scrapedData.videoId) {
-    markdownContent = linkifyYouTubeTimestampsInMarkdown(markdownContent, scrapedData.videoId);
-  }
-
-  // Clean raw transcript (without redundant internal prompt header)
-  const cleanRawTranscript = (
-    scrapedData.rawTranscript ||
-    (scrapedData.isYouTube ? scrapedData.scrapedContent : "") ||
-    ""
-  )
-    .replace(/^\[YouTube Video Description & Chapters\]:[\s\S]*?(?=\[YouTube Video Transcript with Timestamps\]:)/i, "")
-    .replace(/^\[YouTube Video Transcript with Timestamps\]:\s*/i, "")
-    .trim();
-
-  // Optionally append the complete transcript section when requested
-  if (includeTranscript && cleanRawTranscript) {
-    const transcriptSection = formatFullTranscriptSection(cleanRawTranscript, {
-      language,
-      youtubeVideoId: scrapedData.isYouTube ? scrapedData.videoId : undefined,
-    });
-    if (
-      transcriptSection &&
-      !markdownContent.includes("## Transcription complète") &&
-      !markdownContent.includes("## Full Video Transcript")
-    ) {
-      markdownContent = `${markdownContent.trim()}\n\n${transcriptSection}`;
     }
+
+    // Execute AI model
+    const execution = await executeModelCompletion({
+      systemInstruction,
+      userPrompt,
+      provider,
+      model,
+      ollamaBaseUrl,
+      ollamaApiKey,
+      groqApiKey,
+      litellmBaseUrl,
+      litellmApiKey
+    });
+
+    const generatedJson = execution.generatedJson;
+    actualModelUsed = execution.actualModelUsed;
+    effectiveProvider = execution.effectiveProvider;
+
+    title = generatedJson.title || scrapedData.title || "Untitled Hugo Post";
+    rawSlugSource = forcedBaseSlug || generatedJson.suggestedSlug || title;
+    categories = Array.isArray(generatedJson.categories) ? generatedJson.categories : ["Technology"];
+
+    tags = Array.isArray(generatedJson.tags) ? [...generatedJson.tags] : ["tech", "blog", "guide"];
+    const cleanModelTag = actualModelUsed
+      .toLowerCase()
+      .replace(/[^a-z0-9_.:-]/g, "-")
+      .replace(/-+/g, "-");
+    if (cleanModelTag && !tags.some((t) => t.toLowerCase() === cleanModelTag)) {
+      tags.push(cleanModelTag);
+    }
+
+    description = generatedJson.description || scrapedData.metaDescription || `Article summary on ${title}`;
+    markdownContent = generatedJson.markdownContent || `# ${title}\n\n${scrapedData.scrapedContent}`;
+
+    if (scrapedData.isYouTube && scrapedData.videoId) {
+      markdownContent = linkifyYouTubeTimestampsInMarkdown(markdownContent, scrapedData.videoId);
+    }
+
+    // Optionally append the complete transcript section when requested
+    if (includeTranscript && cleanRawTranscript) {
+      const transcriptSection = formatFullTranscriptSection(cleanRawTranscript, {
+        language,
+        youtubeVideoId: scrapedData.isYouTube ? scrapedData.videoId : undefined,
+      });
+      if (
+        transcriptSection &&
+        !markdownContent.includes("## Transcription complète") &&
+        !markdownContent.includes("## Full Video Transcript")
+      ) {
+        markdownContent = `${markdownContent.trim()}\n\n${transcriptSection}`;
+      }
+    }
+
+    hugoFrontMatter = generatedJson.hugoFrontMatter || "";
+    summary = generatedJson.summary || `Extracted and compiled using ${effectiveProvider.toUpperCase()} (${actualModelUsed}).`;
   }
+
+  const baseSlug = forcedBaseSlug
+    ? stripLanguageSuffix(forcedBaseSlug)
+    : sanitizeSlugForFilename(rawSlugSource);
+  const suggestedSlug = langSuffix ? applyLanguageSlugSuffix(baseSlug, langSuffix) : baseSlug;
 
   const readingMetrics = computeReadingMetrics(markdownContent);
-  
+
   // Generate Open Graph (OG) Social Media Image SVG & save to disk
   const ogImagePath = `images/og-${suggestedSlug}.svg`;
   try {
@@ -1708,7 +1770,6 @@ ${scrapedData.scrapedContent}
 
   const imagesYaml = `\nimages:\n  - "${ogImagePath}"\nimage: "${ogImagePath}"`;
 
-  let hugoFrontMatter = generatedJson.hugoFrontMatter;
   if (!hugoFrontMatter || !hugoFrontMatter.includes("---")) {
     const catsYaml = categories.length > 0 ? `\ncategories:\n${categories.map((c: string) => `  - "${c.replace(/"/g, '\\"')}"`).join("\n")}` : "\ncategories: []";
     const tagsYaml = tags.length > 0 ? `\ntags:\n${tags.map((t: string) => `  - "${t.replace(/"/g, '\\"')}"`).join("\n")}` : "\ntags: []";
@@ -1726,7 +1787,6 @@ word_count: ${readingMetrics.words}
 originalUrl: "${scrapedData.url}"
 ---`;
   } else {
-    // Ensure OG image paths, model_used, reading_time and language are present in YAML front matter
     if (!hugoFrontMatter.includes("images:") && !hugoFrontMatter.includes("image:")) {
       hugoFrontMatter = hugoFrontMatter.replace(/---\s*$/, `images:\n  - "${ogImagePath}"\nimage: "${ogImagePath}"\n---`);
     }
@@ -1738,24 +1798,22 @@ originalUrl: "${scrapedData.url}"
     }
   }
 
-  const summary = generatedJson.summary || `Extracted and compiled using ${effectiveProvider.toUpperCase()} (${actualModelUsed}).`;
-
   const hugoFullFile = `${hugoFrontMatter.trim()}\n\n${markdownContent.trim()}\n`;
 
   // Save Hugo markdown file to /app/generated and local volumes
-  const { paths, primaryPath } = saveHugoPostToFile(suggestedSlug, hugoFullFile);
+  const { paths, primaryPath } = saveHugoPostToFile(baseSlug, hugoFullFile, langSuffix);
 
-  // Save companion transcript ._ts file next to the scraped page when full transcript is checked
+  // Save companion transcript file (._ts, ._fr_ts, or ._en_ts) next to the scraped page
   let savedTranscriptPath: string | undefined;
   let transcriptFileName: string | undefined;
-  if (includeTranscript && cleanRawTranscript) {
+  if ((includeTranscript || isTranscriptOnly) && cleanRawTranscript) {
     const transcriptSectionForFile = formatFullTranscriptSection(cleanRawTranscript, {
       language,
       youtubeVideoId: scrapedData.isYouTube ? scrapedData.videoId : undefined,
     });
     const tsHeader = `# ${title}\nSource: ${scrapedData.url}\n\n`;
     const tsFileContent = `${tsHeader}${transcriptSectionForFile || cleanRawTranscript}\n`;
-    const savedTs = saveTranscriptToFile(suggestedSlug, tsFileContent);
+    const savedTs = saveTranscriptToFile(baseSlug, tsFileContent, langSuffix);
     savedTranscriptPath = savedTs.primaryPath;
     transcriptFileName = savedTs.fileName;
   }
@@ -1779,6 +1837,7 @@ originalUrl: "${scrapedData.url}"
     readingTime: readingMetrics.readingTime,
     wordCount: readingMetrics.words,
     language,
+    transcriptOnly: isTranscriptOnly,
     originalUrl: scrapedData.url,
     scrapedTitle: scrapedData.title,
     date: currentDate,
@@ -1799,6 +1858,120 @@ originalUrl: "${scrapedData.url}"
     tiktokThumbnail: scrapedData.thumbnailUrl,
     rawTranscript: cleanRawTranscript || undefined
   };
+}
+
+// Common generation function for POST and GET
+async function handleScrapeAndGenerate(params: {
+  url: string;
+  author?: string;
+  tone?: string;
+  language?: string;
+  customCategories?: string;
+  customTags?: string;
+  provider?: "gemini" | "groq" | "ollama" | "litellm";
+  model?: string;
+  remoteCapability?: string;
+  includeTranscript?: boolean;
+  youtubeApiKey?: string;
+  ollamaBaseUrl?: string;
+  ollamaApiKey?: string;
+  groqApiKey?: string;
+  litellmBaseUrl?: string;
+  litellmApiKey?: string;
+}) {
+  const { 
+    url, 
+    author = "Personal Blog", 
+    tone = "informative", 
+    language = "french", 
+    customCategories, 
+    customTags,
+    provider,
+    model = "gemini-flash-lite-latest",
+    remoteCapability = "google-free",
+    includeTranscript = true,
+    youtubeApiKey,
+    ollamaBaseUrl,
+    ollamaApiKey,
+    groqApiKey,
+    litellmBaseUrl,
+    litellmApiKey
+  } = params;
+
+  if (!url) {
+    throw new Error("URL parameter is required");
+  }
+
+  // 1. Scrape the URL once using chosen remote capability
+  const scrapedData = await scrapeUrl(url, remoteCapability, youtubeApiKey);
+  const langLower = (language || "french").toLowerCase().trim();
+  const isBoth = langLower === "both" || langLower.includes("both") || langLower.includes("biling");
+
+  if (isBoth) {
+    // Generate twice: French (_fr / ._fr_ts) and English (_en / ._en_ts)
+    const frPost = await buildGeneratedPostForLanguage({
+      scrapedData,
+      author,
+      tone,
+      language: "french",
+      langSuffix: "fr",
+      customCategories,
+      customTags,
+      provider,
+      model,
+      remoteCapability,
+      includeTranscript,
+      ollamaBaseUrl,
+      ollamaApiKey,
+      groqApiKey,
+      litellmBaseUrl,
+      litellmApiKey,
+    });
+
+    const sharedBaseSlug = stripLanguageSuffix(frPost.suggestedSlug);
+    const enPost = await buildGeneratedPostForLanguage({
+      scrapedData,
+      author,
+      tone,
+      language: "english",
+      langSuffix: "en",
+      forcedBaseSlug: sharedBaseSlug,
+      customCategories,
+      customTags,
+      provider,
+      model,
+      remoteCapability,
+      includeTranscript,
+      ollamaBaseUrl,
+      ollamaApiKey,
+      groqApiKey,
+      litellmBaseUrl,
+      litellmApiKey,
+    });
+
+    return {
+      ...frPost,
+      generatedPosts: [frPost, enPost],
+    };
+  }
+
+  return await buildGeneratedPostForLanguage({
+    scrapedData,
+    author,
+    tone,
+    language,
+    customCategories,
+    customTags,
+    provider,
+    model,
+    remoteCapability,
+    includeTranscript,
+    ollamaBaseUrl,
+    ollamaApiKey,
+    groqApiKey,
+    litellmBaseUrl,
+    litellmApiKey,
+  });
 }
 
 // On-demand Translation function for existing generated posts
@@ -1875,9 +2048,10 @@ ${post.markdownContent || post.hugoFullFile}
   const effectiveProvider = execution.effectiveProvider;
 
   const title = generatedJson.title || post.title;
-  const langSuffix = targetLanguage === "french" ? "-fr" : targetLanguage === "english" ? "-en" : "-bilingual";
-  const baseSlug = (post.suggestedSlug || "hugo-post").replace(/-(fr|en|bilingual)$/, "");
-  const suggestedSlug = `${baseSlug}${langSuffix}`;
+  const langSuffix: LanguageFileSuffix | undefined =
+    targetLanguage === "french" ? "fr" : targetLanguage === "english" ? "en" : undefined;
+  const baseSlug = stripLanguageSuffix(post.suggestedSlug || "hugo-post");
+  const suggestedSlug = langSuffix ? applyLanguageSlugSuffix(baseSlug, langSuffix) : `${baseSlug}-bilingual`;
 
   const categories = Array.isArray(generatedJson.categories) ? generatedJson.categories : (post.categories || ["Technology"]);
   let tags: string[] = Array.isArray(generatedJson.tags) ? [...generatedJson.tags] : (post.tags || ["tech", "blog"]);
@@ -1958,7 +2132,7 @@ originalUrl: "${post.originalUrl || ""}"
     });
     const tsHeader = `# ${title}\nSource: ${post.originalUrl || ""}\n\n`;
     const tsFileContent = `${tsHeader}${transcriptSectionForFile || post.rawTranscript}\n`;
-    const savedTs = saveTranscriptToFile(suggestedSlug, tsFileContent);
+    const savedTs = saveTranscriptToFile(baseSlug, tsFileContent, langSuffix);
     savedTranscriptPath = savedTs.primaryPath;
     transcriptFileName = savedTs.fileName;
   }
@@ -2305,12 +2479,16 @@ app.get("/api/generated-files", (req, res) => {
         try {
           const entries = fs.readdirSync(dir);
           for (const entryName of entries) {
-            if (!entryName.endsWith(".md") && !entryName.endsWith("._ts")) continue;
+            const isTranscript =
+              entryName.endsWith("._ts") ||
+              entryName.endsWith("._en_ts") ||
+              entryName.endsWith("._fr_ts");
+            if (!entryName.endsWith(".md") && !isTranscript) continue;
             const fullPath = path.join(dir, entryName);
             const stats = fs.statSync(fullPath);
             if (!stats.isFile()) continue;
 
-            const type: GeneratedFileType = entryName.endsWith("._ts") ? "transcript" : "markdown";
+            const type: GeneratedFileType = isTranscript ? "transcript" : "markdown";
             if (!foundFilesMap.has(entryName)) {
               foundFilesMap.set(entryName, {
                 fileName: entryName,

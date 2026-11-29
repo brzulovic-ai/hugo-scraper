@@ -34,6 +34,9 @@ export interface HugoPost {
   wordCount?: number;
   ogImage?: string;
   images?: string[];
+  language?: string;
+  transcriptOnly?: boolean;
+  generatedPosts?: HugoPost[];
 }
 
 export interface UserSettingsProfile {

@@ -42,16 +42,15 @@ describe("Hugo Utility & Helper Tests", () => {
   });
 
   describe("getLanguageConfig & SUPPORTED_LANGUAGES", () => {
-    it("has 'both' as default supported language", () => {
+    it("has 'french' as default supported language", () => {
       const defaultLang = SUPPORTED_LANGUAGES.find((l) => (l as any).default);
-      expect(defaultLang?.id).toBe("both");
+      expect(defaultLang?.id).toBe("french");
     });
 
-    it("returns bilingual configuration for 'both'", () => {
+    it("returns dual-edition configuration for 'both'", () => {
       const config = getLanguageConfig("both");
       expect(config.id).toBe("both");
       expect(config.isBilingual).toBe(true);
-      expect(config.instructions.toLowerCase()).toContain("bilingual");
       expect(config.instructions).toContain("French");
       expect(config.instructions).toContain("English");
     });
@@ -70,9 +69,9 @@ describe("Hugo Utility & Helper Tests", () => {
       expect(config.instructions).toContain("English");
     });
 
-    it("falls back gracefully for unknown language codes", () => {
-      const config = getLanguageConfig("both");
-      expect(config.id).toBe("both");
+    it("falls back to French when language is omitted", () => {
+      const config = getLanguageConfig();
+      expect(config.id).toBe("french");
     });
   });
 

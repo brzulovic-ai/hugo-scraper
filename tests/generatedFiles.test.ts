@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import path from "path";
 import {
   sanitizeSlugForFilename,
+  stripLanguageSuffix,
+  applyLanguageSlugSuffix,
   getTranscriptFileName,
   getMarkdownFileName,
   sanitizeGeneratedRelativePath,
@@ -16,15 +18,31 @@ describe("generatedFiles helpers", () => {
     expect(sanitizeSlugForFilename("///")).toBe("hugo-post");
   });
 
-  it("generates matching .md and ._ts companion filenames", () => {
+  it("strips and applies _en / _fr language suffixes cleanly", () => {
+    expect(stripLanguageSuffix("n8n-agents-ia_fr")).toBe("n8n-agents-ia");
+    expect(stripLanguageSuffix("n8n-agents-ia_en")).toBe("n8n-agents-ia");
+    expect(stripLanguageSuffix("n8n-agents-ia-bilingual")).toBe("n8n-agents-ia");
+    expect(applyLanguageSlugSuffix("n8n-agents-ia", "fr")).toBe("n8n-agents-ia_fr");
+    expect(applyLanguageSlugSuffix("n8n-agents-ia_fr", "en")).toBe("n8n-agents-ia_en");
+  });
+
+  it("generates matching .md and ._ts / ._fr_ts / ._en_ts companion filenames", () => {
     expect(getMarkdownFileName("n8n-agents-ia")).toBe("n8n-agents-ia.md");
     expect(getTranscriptFileName("n8n-agents-ia")).toBe("n8n-agents-ia._ts");
+    expect(getMarkdownFileName("n8n-agents-ia", "fr")).toBe("n8n-agents-ia_fr.md");
+    expect(getMarkdownFileName("n8n-agents-ia", "en")).toBe("n8n-agents-ia_en.md");
+    expect(getTranscriptFileName("n8n-agents-ia", "fr")).toBe("n8n-agents-ia._fr_ts");
+    expect(getTranscriptFileName("n8n-agents-ia", "en")).toBe("n8n-agents-ia._en_ts");
     expect(getTranscriptFileName("AI Agents: Deep Dive!")).toBe("ai-agents-deep-dive._ts");
   });
 
-  it("accepts valid generated relative paths (.md, ._ts, images/*.svg)", () => {
+  it("accepts valid generated relative paths (.md, ._ts, ._en_ts, ._fr_ts, images/*.svg)", () => {
     expect(sanitizeGeneratedRelativePath("my-post.md")).toBe("my-post.md");
+    expect(sanitizeGeneratedRelativePath("my-post_fr.md")).toBe("my-post_fr.md");
+    expect(sanitizeGeneratedRelativePath("my-post_en.md")).toBe("my-post_en.md");
     expect(sanitizeGeneratedRelativePath("my-post._ts")).toBe("my-post._ts");
+    expect(sanitizeGeneratedRelativePath("my-post._fr_ts")).toBe("my-post._fr_ts");
+    expect(sanitizeGeneratedRelativePath("my-post._en_ts")).toBe("my-post._en_ts");
     expect(sanitizeGeneratedRelativePath("images/og-my-post.svg")).toBe("images/og-my-post.svg");
     expect(sanitizeGeneratedRelativePath("/my-post._ts")).toBe("my-post._ts");
   });
@@ -43,6 +61,12 @@ describe("generatedFiles helpers", () => {
     const baseDir = "/app/generated";
     expect(resolveConstrainedGeneratedPath(baseDir, "video-post._ts")).toBe(
       path.resolve(baseDir, "video-post._ts")
+    );
+    expect(resolveConstrainedGeneratedPath(baseDir, "video-post._fr_ts")).toBe(
+      path.resolve(baseDir, "video-post._fr_ts")
+    );
+    expect(resolveConstrainedGeneratedPath(baseDir, "video-post._en_ts")).toBe(
+      path.resolve(baseDir, "video-post._en_ts")
     );
     expect(resolveConstrainedGeneratedPath(baseDir, "images/og-video-post.svg")).toBe(
       path.resolve(baseDir, "images/og-video-post.svg")
