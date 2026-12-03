@@ -12,10 +12,12 @@ import {
   applyLanguageSlugSuffix,
   getMarkdownFileName,
   getTranscriptFileName,
+  sanitizeGeneratedRelativePath,
   resolveConstrainedGeneratedPath,
   GeneratedFileType,
   LanguageFileSuffix,
 } from "./src/utils/generatedFiles";
+import { getExpectedPostFiles } from "./src/utils/postFiles";
 import {
   DEFAULT_LITELLM_BASE_URL,
   isValidLiteLLMUrlCandidate,
@@ -25,6 +27,16 @@ import {
   extractLiteLLMModelsFromPayload,
   formatProxyFetchError,
 } from "./src/utils/litellm";
+import {
+  isMediumUrl,
+  isMediumHtml,
+  isMediumPaywalledContent,
+  isErrorOrChallengeHtml,
+  cleanMediumTitle,
+  buildMediumBypassCandidates,
+  extractMediumStructuredContent,
+  parseJinaReaderText,
+} from "./src/utils/medium";
 
 // Load environment variables
 dotenv.config();
@@ -602,22 +614,35 @@ async function scrapeUrl(
   }
 
   // Helper to extract via Cheerio
-  const parseHtmlWithCheerio = (html: string): ScrapedResult => {
+  const parseHtmlWithCheerio = (html: string, sourceUrl: string = formattedUrl): ScrapedResult => {
     const $ = cheerio.load(html);
 
     // Get metadata
-    const pageTitle = $("title").text().trim() || $("h1").first().text().trim() || "Untitled Scraped Page";
-    const metaDescription = 
+    const rawPageTitle =
+      $("h1").first().text().trim() ||
+      $("title").text().trim() ||
+      "Untitled Scraped Page";
+    const pageTitle = (isMediumUrl(sourceUrl) || isMediumHtml(html))
+      ? (cleanMediumTitle(rawPageTitle) || rawPageTitle)
+      : rawPageTitle;
+    const metaDescription =
       $('meta[name="description"]').attr("content") ||
       $('meta[property="og:description"]').attr("content") ||
       $('meta[name="twitter:description"]').attr("content") ||
       "";
+    const metaAuthor =
+      $('meta[name="author"]').attr("content") ||
+      $('meta[property="article:author"]').attr("content") ||
+      undefined;
 
     // Strip unnecessary elements
     $("script, style, svg, iframe, noscript, nav, footer, header, aside, link, .header, .footer, .nav, .sidebar, .comments").remove();
 
-    // Extract main content areas
-    let contentContainer = $("article");
+    // Extract main content areas (Freedium uses .main-content; Medium/blogs use article)
+    let contentContainer = $(".main-content");
+    if (contentContainer.length === 0) {
+      contentContainer = $("article");
+    }
     if (contentContainer.length === 0) {
       contentContainer = $("[class*='article'], [class*='post'], [class*='content'], [id*='article'], [id*='post'], [id*='content']");
     }
@@ -628,18 +653,21 @@ async function scrapeUrl(
       contentContainer = $("body");
     }
 
-    // Capture main paragraphs, lists, tables, and headings
+    // Capture main paragraphs, lists, tables, blockquotes, and headings
     const scrapedElements: string[] = [];
-    
+
     if (metaDescription) {
       scrapedElements.push(`[Meta Description]: ${metaDescription}`);
     }
 
-    contentContainer.find("h1, h2, h3, h4, p, li, table, pre, code").each((_, element) => {
+    contentContainer.find("h1, h2, h3, h4, p, li, table, pre, code, blockquote").each((_, element) => {
       const el = $(element);
       const tagName = element.tagName.toLowerCase();
+      if (tagName === "code" && el.closest("pre").length > 0) {
+        return;
+      }
       const text = el.text().replace(/\s+/g, " ").trim();
-      
+
       if (text.length > 3) {
         if (tagName.startsWith("h")) {
           scrapedElements.push(`[Header ${tagName}]: ${text}`);
@@ -647,6 +675,8 @@ async function scrapeUrl(
           scrapedElements.push(`[List Item]: ${text}`);
         } else if (tagName === "pre" || tagName === "code") {
           scrapedElements.push(`[Code/Snippet]: ${text}`);
+        } else if (tagName === "blockquote") {
+          scrapedElements.push(`> ${text}`);
         } else if (tagName === "table") {
           scrapedElements.push(`[TableData]: ${text}`);
         } else {
@@ -664,18 +694,143 @@ async function scrapeUrl(
       isYouTube: false,
       videoId: undefined,
       thumbnailUrl: undefined,
-      author: undefined,
+      author: metaAuthor ? metaAuthor.trim() : undefined,
       rawTranscript: undefined
     };
+  };
+
+  // Dedicated Medium paywall bypass pipeline across mirrors, crawler headers, and Wayback archive
+  const attemptMediumPaywallBypass = async (urlToBypass: string): Promise<ScrapedResult | null> => {
+    const candidates = buildMediumBypassCandidates(urlToBypass);
+    const defaultBrowserHeaders = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+    };
+
+    for (const candidate of candidates) {
+      try {
+        console.log(`[Scraper][Medium Bypass] Trying ${candidate.name}: ${candidate.url}`);
+        const res = await fetch(candidate.url, {
+          headers: candidate.kind === "jina-text"
+            ? { "Accept": "text/plain", "User-Agent": defaultBrowserHeaders["User-Agent"] }
+            : (candidate.headers || defaultBrowserHeaders),
+          redirect: "follow",
+          signal: AbortSignal.timeout(10000),
+        });
+
+        if (!res.ok) {
+          console.warn(`[Scraper][Medium Bypass] ${candidate.name} returned HTTP ${res.status}`);
+          continue;
+        }
+
+        const body = await res.text();
+        if (candidate.kind === "jina-text") {
+          const parsedJina = parseJinaReaderText(body, urlToBypass);
+          if (
+            parsedJina &&
+            parsedJina.scrapedContent.length >= 400 &&
+            !isMediumPaywalledContent(parsedJina.scrapedContent)
+          ) {
+            console.log(`[Scraper][Medium Bypass] Success via ${candidate.name} (${parsedJina.scrapedContent.length} chars)`);
+            return {
+              title: parsedJina.title,
+              metaDescription: `Extracted via ${candidate.name}`,
+              scrapedContent: parsedJina.scrapedContent,
+              url: formattedUrl,
+              isYouTube: false,
+            };
+          }
+          continue;
+        }
+
+        if (isErrorOrChallengeHtml(body)) {
+          console.warn(`[Scraper][Medium Bypass] ${candidate.name} returned challenge/error page`);
+          continue;
+        }
+
+        if (candidate.kind === "direct-crawler") {
+          const structured = extractMediumStructuredContent(body);
+          if (
+            structured?.bodyText &&
+            structured.bodyText.length >= 800 &&
+            !isMediumPaywalledContent(structured.bodyText)
+          ) {
+            console.log(`[Scraper][Medium Bypass] Success via ${candidate.name} structured data (${structured.bodyText.length} chars)`);
+            return {
+              title: structured.title || formattedUrl,
+              metaDescription: structured.metaDescription || "Extracted from Medium structured content",
+              scrapedContent: structured.bodyText.slice(0, 35000),
+              url: formattedUrl,
+              isYouTube: false,
+              author: structured.author,
+            };
+          }
+        }
+
+        const parsedCandidate = parseHtmlWithCheerio(body, urlToBypass);
+        if (
+          parsedCandidate.scrapedContent.length >= 500 &&
+          !isMediumPaywalledContent(parsedCandidate.scrapedContent) &&
+          !isMediumPaywalledContent(body)
+        ) {
+          console.log(`[Scraper][Medium Bypass] Success via ${candidate.name} (${parsedCandidate.scrapedContent.length} chars)`);
+          return {
+            ...parsedCandidate,
+            metaDescription: parsedCandidate.metaDescription || `Extracted via ${candidate.name} Medium bypass`,
+          };
+        }
+      } catch (err: any) {
+        console.warn(`[Scraper][Medium Bypass] ${candidate.name} error: ${err?.message || err}`);
+      }
+    }
+
+    // Final fallback: Wayback Machine latest snapshot
+    try {
+      const wbLookupUrl = `https://archive.org/wayback/available?url=${encodeURIComponent(urlToBypass)}`;
+      const wbRes = await fetch(wbLookupUrl, { signal: AbortSignal.timeout(8000) });
+      if (wbRes.ok) {
+        const wbJson: any = await wbRes.json();
+        const snapshotUrl = wbJson?.archived_snapshots?.closest?.available
+          ? wbJson.archived_snapshots.closest.url
+          : undefined;
+        if (snapshotUrl) {
+          console.log(`[Scraper][Medium Bypass] Trying Wayback snapshot: ${snapshotUrl}`);
+          const snapRes = await fetch(snapshotUrl, {
+            headers: defaultBrowserHeaders,
+            redirect: "follow",
+            signal: AbortSignal.timeout(10000),
+          });
+          if (snapRes.ok) {
+            const snapHtml = await snapRes.text();
+            if (!isErrorOrChallengeHtml(snapHtml)) {
+              const parsedSnap = parseHtmlWithCheerio(snapHtml, urlToBypass);
+              if (
+                parsedSnap.scrapedContent.length >= 500 &&
+                !isMediumPaywalledContent(parsedSnap.scrapedContent)
+              ) {
+                console.log(`[Scraper][Medium Bypass] Success via Wayback snapshot (${parsedSnap.scrapedContent.length} chars)`);
+                return parsedSnap;
+              }
+            }
+          }
+        }
+      }
+    } catch (wbErr: any) {
+      console.warn(`[Scraper][Medium Bypass] Wayback lookup failed: ${wbErr?.message || wbErr}`);
+    }
+
+    return null;
   };
 
   try {
     console.log(`[Scraper] Fetching: ${formattedUrl} using mode: ${remoteCapability}`);
 
+    const mediumUrlDetected = isMediumUrl(formattedUrl);
     let fetchSuccess = false;
     let htmlContent = "";
 
-    // If reader proxy is forced or default fallback
+    // If reader proxy is requested, try Jina AI first
     if (remoteCapability === "reader-proxy") {
       try {
         const proxyUrl = `https://r.jina.ai/${formattedUrl}`;
@@ -683,26 +838,32 @@ async function scrapeUrl(
           headers: {
             "Accept": "text/plain",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-          }
+          },
+          signal: AbortSignal.timeout(10000)
         });
         if (proxyRes.ok) {
           const proxyText = await proxyRes.text();
-          if (proxyText && proxyText.length > 100) {
+          const parsedJina = parseJinaReaderText(proxyText, formattedUrl);
+          if (
+            parsedJina &&
+            (!mediumUrlDetected || (!isMediumPaywalledContent(parsedJina.scrapedContent) && parsedJina.scrapedContent.length >= 1200))
+          ) {
             return {
-              title: formattedUrl,
-              metaDescription: "Extracted via Remote Reader Proxy",
-              scrapedContent: proxyText.slice(0, 35000),
+              title: parsedJina.title,
+              metaDescription: parsedJina.metaDescription,
+              scrapedContent: parsedJina.scrapedContent,
               url: formattedUrl,
               isYouTube: false,
-              videoId: undefined,
-              thumbnailUrl: undefined,
-              author: undefined,
-              rawTranscript: undefined
             };
           }
         }
       } catch (proxyErr) {
-        console.warn("[Scraper] Reader proxy attempt failed, falling back to direct fetch", proxyErr);
+        console.warn("[Scraper] Reader proxy attempt failed, falling back to direct/bypass fetch", proxyErr);
+      }
+
+      if (mediumUrlDetected) {
+        const mediumBypassed = await attemptMediumPaywallBypass(formattedUrl);
+        if (mediumBypassed) return mediumBypassed;
       }
     }
 
@@ -710,7 +871,7 @@ async function scrapeUrl(
     try {
       const response = await fetch(formattedUrl, {
         headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9"
         },
@@ -728,6 +889,48 @@ async function scrapeUrl(
       console.warn(`[Scraper] Direct fetch error: ${directErr.message}`);
     }
 
+    const isMediumTarget = mediumUrlDetected || (Boolean(htmlContent) && isMediumHtml(htmlContent));
+
+    if (isMediumTarget) {
+      // Check if direct HTML already gave us full non-paywalled content (e.g., free story or friend link)
+      if (htmlContent && !isErrorOrChallengeHtml(htmlContent)) {
+        const directParsed = parseHtmlWithCheerio(htmlContent, formattedUrl);
+        const directIsPaywalled =
+          isMediumPaywalledContent(htmlContent) ||
+          isMediumPaywalledContent(directParsed.scrapedContent);
+
+        if (!directIsPaywalled && directParsed.scrapedContent.length >= 1200) {
+          return directParsed;
+        }
+
+        // Check embedded Apollo / JSON-LD structured content before external mirrors
+        const structured = extractMediumStructuredContent(htmlContent);
+        if (
+          structured?.bodyText &&
+          structured.bodyText.length >= 1200 &&
+          !isMediumPaywalledContent(structured.bodyText)
+        ) {
+          return {
+            title: structured.title || directParsed.title,
+            metaDescription: structured.metaDescription || directParsed.metaDescription,
+            scrapedContent: structured.bodyText.slice(0, 35000),
+            url: formattedUrl,
+            isYouTube: false,
+            author: structured.author || directParsed.author,
+          };
+        }
+
+        console.log(`[Scraper] Medium paywall or truncation detected for ${formattedUrl}; engaging bypass mirrors...`);
+      } else {
+        console.log(`[Scraper] Direct Medium fetch failed/blocked for ${formattedUrl}; engaging bypass mirrors...`);
+      }
+
+      const mediumBypassed = await attemptMediumPaywallBypass(formattedUrl);
+      if (mediumBypassed) {
+        return mediumBypassed;
+      }
+    }
+
     // If direct fetch didn't yield usable HTML or failed, attempt remote reader proxy fallback
     if (!fetchSuccess || htmlContent.length < 200) {
       console.log(`[Scraper] Attempting remote proxy extraction for: ${formattedUrl}`);
@@ -739,17 +942,14 @@ async function scrapeUrl(
         });
         if (proxyRes.ok) {
           const proxyText = await proxyRes.text();
-          if (proxyText && proxyText.length > 50) {
+          const parsedJina = parseJinaReaderText(proxyText, formattedUrl);
+          if (parsedJina) {
             return {
-              title: formattedUrl,
+              title: parsedJina.title,
               metaDescription: "Extracted via Remote Reader fallback",
-              scrapedContent: proxyText.slice(0, 35000),
+              scrapedContent: parsedJina.scrapedContent,
               url: formattedUrl,
               isYouTube: false,
-              videoId: undefined,
-              thumbnailUrl: undefined,
-              author: undefined,
-              rawTranscript: undefined
             };
           }
         }
@@ -762,7 +962,7 @@ async function scrapeUrl(
       throw new Error(`Unable to fetch content from ${formattedUrl}. The remote server may be blocking scrapers or unreachable.`);
     }
 
-    const parsed = parseHtmlWithCheerio(htmlContent);
+    const parsed = parseHtmlWithCheerio(htmlContent, formattedUrl);
     if (!parsed.scrapedContent || parsed.scrapedContent.trim().length === 0) {
       throw new Error("Page was fetched, but no readable body text could be extracted.");
     }
@@ -1540,8 +1740,8 @@ async function buildGeneratedPostForLanguage(params: {
 
     description = (scrapedData.metaDescription || `${isFrench ? "Transcription complète de" : "Full transcript for"} ${title}`).slice(0, 200);
     summary = isFrench
-      ? `Transcription brute extraite directement depuis ${scrapedData.url} (mode Transcript Only).`
-      : `Raw transcript extracted directly from ${scrapedData.url} (Transcript Only mode).`;
+      ? `Transcription / contenu brut extrait directement depuis ${scrapedData.url} (mode Transcript / Scrapping).`
+      : `Raw transcript / scraped content extracted directly from ${scrapedData.url} (Transcript / Scrapping mode).`;
   } else {
     const langRule = getLanguagePromptRules(language);
     let systemInstruction = "";
@@ -2626,6 +2826,151 @@ app.get("/api/generated-files/download", (req, res) => {
   }
 
   return res.status(404).json({ success: false, error: "Requested file not found in /app/generated" });
+});
+
+// Save missing (or updated) .md, ._ts/._fr_ts/._en_ts, and OG SVG files for loaded localStorage posts into /app/generated
+app.post("/api/generated-files/save", (req, res) => {
+  try {
+    const body = req.body || {};
+    const postsInput = Array.isArray(body.posts)
+      ? body.posts
+      : body.post
+      ? [body.post]
+      : [];
+
+    if (postsInput.length === 0) {
+      return res.status(400).json({ success: false, error: "No posts provided to save." });
+    }
+    if (postsInput.length > 100) {
+      return res.status(400).json({ success: false, error: "Too many posts in a single save request (max 100)." });
+    }
+
+    const overwrite = Boolean(body.overwrite);
+    const primaryCheckDir = fs.existsSync("/app/generated") ? "/app/generated" : getGeneratedDirs()[0];
+
+    const existsInGenerated = (relativePath: string): boolean => {
+      const safeRel = sanitizeGeneratedRelativePath(relativePath);
+      if (!safeRel) return false;
+      const resolved = resolveConstrainedGeneratedPath(primaryCheckDir, safeRel);
+      return Boolean(resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile());
+    };
+
+    const savedFiles: string[] = [];
+    const skippedFiles: string[] = [];
+    const results: Array<{
+      suggestedSlug: string;
+      savedFilePath: string;
+      savedTranscriptPath?: string;
+      transcriptFileName?: string;
+      ogImagePath: string;
+      savedCount: number;
+    }> = [];
+
+    for (const rawPost of postsInput) {
+      if (!rawPost || typeof rawPost !== "object") continue;
+      const expected = getExpectedPostFiles(rawPost);
+      let postSavedCount = 0;
+
+      // 1. Save Hugo Markdown file (.md)
+      const fullMarkdownContent = (
+        rawPost.hugoFullFile ||
+        `${String(rawPost.hugoFrontMatter || "").trim()}\n\n${String(rawPost.markdownContent || "").trim()}`
+      ).trim();
+
+      let savedFilePath = `/app/generated/${expected.mdFileName}`;
+      if (fullMarkdownContent) {
+        if (overwrite || !existsInGenerated(expected.mdFileName)) {
+          const savedMd = saveHugoPostToFile(expected.baseSlug, `${fullMarkdownContent}\n`, expected.langSuffix);
+          savedFilePath = savedMd.primaryPath;
+          savedFiles.push(expected.mdFileName);
+          postSavedCount++;
+        } else {
+          skippedFiles.push(expected.mdFileName);
+        }
+      }
+
+      // 2. Save companion transcript file (._ts / ._fr_ts / ._en_ts) if transcript content exists
+      let savedTranscriptPath: string | undefined;
+      let transcriptFileName: string | undefined;
+      if (expected.transcriptFileName) {
+        let transcriptBody = "";
+        if (typeof rawPost.rawTranscript === "string" && rawPost.rawTranscript.trim()) {
+          transcriptBody =
+            formatFullTranscriptSection(rawPost.rawTranscript, {
+              language: rawPost.language,
+              youtubeVideoId: rawPost.youtubeVideoId,
+            }) || rawPost.rawTranscript.trim();
+        } else if (typeof rawPost.markdownContent === "string") {
+          const match = rawPost.markdownContent.match(
+            /(##\s*(?:Transcription complète|Full Video Transcript)[\s\S]*)$/i
+          );
+          if (match) {
+            transcriptBody = match[1].trim();
+          }
+        }
+
+        if (transcriptBody) {
+          transcriptFileName = expected.transcriptFileName;
+          if (overwrite || !existsInGenerated(expected.transcriptFileName)) {
+            const tsHeader = `# ${rawPost.title || expected.cleanSlug}\nSource: ${rawPost.originalUrl || ""}\n\n`;
+            const savedTs = saveTranscriptToFile(
+              expected.baseSlug,
+              `${tsHeader}${transcriptBody}\n`,
+              expected.langSuffix
+            );
+            savedTranscriptPath = savedTs.primaryPath;
+            transcriptFileName = savedTs.fileName;
+            savedFiles.push(savedTs.fileName);
+            postSavedCount++;
+          } else {
+            savedTranscriptPath = `/app/generated/${expected.transcriptFileName}`;
+            skippedFiles.push(expected.transcriptFileName);
+          }
+        }
+      }
+
+      // 3. Save OG image SVG (images/og-<slug>.svg)
+      if (overwrite || !existsInGenerated(expected.ogImageRelativePath)) {
+        const metrics = computeReadingMetrics(rawPost.markdownContent || fullMarkdownContent);
+        const ogSvg = generateOgImageSvg({
+          title: rawPost.title || expected.cleanSlug,
+          description: rawPost.description || "",
+          author: rawPost.author || "Personal Blog",
+          date: rawPost.date || new Date().toISOString().split("T")[0],
+          readingTime: rawPost.readingTime || metrics.readingTime,
+          wordCount: rawPost.wordCount || metrics.words,
+          tags: Array.isArray(rawPost.tags) ? rawPost.tags : [],
+          categories: Array.isArray(rawPost.categories) ? rawPost.categories : [],
+          slug: expected.cleanSlug,
+        });
+        saveOgImageToFile(expected.cleanSlug, ogSvg);
+        savedFiles.push(expected.ogImageRelativePath);
+        postSavedCount++;
+      } else {
+        skippedFiles.push(expected.ogImageRelativePath);
+      }
+
+      results.push({
+        suggestedSlug: expected.cleanSlug,
+        savedFilePath,
+        savedTranscriptPath,
+        transcriptFileName,
+        ogImagePath: expected.ogImageRelativePath,
+        savedCount: postSavedCount,
+      });
+    }
+
+    return res.json({
+      success: true,
+      savedFiles,
+      skippedFiles,
+      savedCount: savedFiles.length,
+      results,
+    });
+  } catch (err: any) {
+    console.error("[Storage] Error saving files to /app/generated:", err);
+    return res.status(500).json({ success: false, error: err.message || "Failed to save files to /app/generated" });
+  }
 });
 
 // REST API POST endpoint to translate an existing generated Hugo post

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { 
   FileCode, 
   Link2, 
@@ -43,7 +43,8 @@ import {
   BookmarkCheck,
   Share2,
   ClipboardCopy,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Save
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { HugoPost, GenerationOptions, HistoryItem, UserSettingsProfile, GeneratedFileEntry } from "./types";
@@ -60,6 +61,7 @@ import { generateOgImagePath } from "./utils/ogImage";
 import { buildYouTubeTimestampUrl, formatFullTranscriptSection } from "./utils/youtube";
 import { apiUrl } from "./utils/apiUrl";
 import { DEFAULT_LITELLM_BASE_URL, formatEndpointHostLabel } from "./utils/litellm";
+import { getMissingPostFiles, getMissingPostsFromHistory } from "./utils/postFiles";
 
 const PRESET_ARTICLES = [
   {
@@ -116,6 +118,8 @@ export default function App() {
   const [autoTriggeredMessage, setAutoTriggeredMessage] = useState<string | null>(null);
   
   const [selectedProvider, setSelectedProvider] = useState<AIProvider>("gemini");
+  const selectedProviderRef = useRef<AIProvider>(selectedProvider);
+  selectedProviderRef.current = selectedProvider;
   const [ollamaStatus, setOllamaStatus] = useState<{
     checked: boolean;
     reachable: boolean;
@@ -222,6 +226,8 @@ export default function App() {
   const [generatedFiles, setGeneratedFiles] = useState<GeneratedFileEntry[]>([]);
   const [generatedFilesLoading, setGeneratedFilesLoading] = useState(false);
   const [generatedFilesError, setGeneratedFilesError] = useState<string | null>(null);
+  const [savingFiles, setSavingFiles] = useState(false);
+  const [saveFilesFeedback, setSaveFilesFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
   // Persistent user settings profile (localStorage)
   const [savedProfile, setSavedProfile] = useState<UserSettingsProfile | null>(null);
@@ -257,11 +263,12 @@ export default function App() {
           loading: false
         });
         // If models found and current model isn't in it, pick the first one if on Ollama
-        if (data.models && data.models.length > 0 && selectedProvider === "ollama") {
-          const currentInList = data.models.includes(options.model);
-          if (!currentInList) {
-            setOptions(prev => ({ ...prev, model: data.models[0] }));
-          }
+        if (data.models && data.models.length > 0 && selectedProviderRef.current === "ollama") {
+          setOptions(prev => ({
+            ...prev,
+            provider: "ollama",
+            model: prev.provider === "ollama" && data.models.includes(prev.model) ? prev.model : data.models[0]
+          }));
         }
       } else {
         setOllamaStatus({
@@ -281,7 +288,7 @@ export default function App() {
         error: err.message || "Failed to connect to Ollama daemon"
       });
     }
-  }, [options.ollamaBaseUrl, options.ollamaApiKey, options.model, selectedProvider]);
+  }, [options.ollamaBaseUrl, options.ollamaApiKey]);
 
   // Scan and detect LiteLLM Proxy endpoint and configured models
   const checkLiteLLM = useCallback(async (endpointUrl?: string, apiKeyVal?: string) => {
@@ -310,11 +317,12 @@ export default function App() {
           models,
           loading: false
         });
-        if (models.length > 0 && selectedProvider === "litellm") {
-          const currentInList = models.includes(options.model);
-          if (!currentInList) {
-            setOptions(prev => ({ ...prev, model: models[0] }));
-          }
+        if (models.length > 0 && selectedProviderRef.current === "litellm") {
+          setOptions(prev => ({
+            ...prev,
+            provider: "litellm",
+            model: prev.provider === "litellm" && models.includes(prev.model) ? prev.model : models[0]
+          }));
         }
       } else {
         setLiteLLMStatus({
@@ -337,7 +345,7 @@ export default function App() {
         error: err.message || "Failed to connect to LiteLLM Proxy"
       }));
     }
-  }, [options.litellmBaseUrl, options.litellmApiKey, options.model, selectedProvider]);
+  }, [options.litellmBaseUrl, options.litellmApiKey]);
 
   // Scan and detect Groq API status and available live models
   const checkGroq = useCallback(async (apiKeyVal?: string) => {
@@ -355,11 +363,12 @@ export default function App() {
           models,
           loading: false
         });
-        if (models.length > 0 && selectedProvider === "groq") {
-          const currentInList = models.includes(options.model);
-          if (!currentInList && !useCustomModel) {
-            setOptions(prev => ({ ...prev, model: models[0] }));
-          }
+        if (models.length > 0 && selectedProviderRef.current === "groq" && !useCustomModel) {
+          setOptions(prev => ({
+            ...prev,
+            provider: "groq",
+            model: prev.provider === "groq" && models.includes(prev.model) ? prev.model : models[0]
+          }));
         }
       } else {
         setGroqStatus({
@@ -381,7 +390,7 @@ export default function App() {
         error: err.message || "Failed to connect to Groq API"
       }));
     }
-  }, [options.groqApiKey, options.model, selectedProvider, useCustomModel]);
+  }, [options.groqApiKey, useCustomModel]);
 
   // Scan and detect Gemini API status and available live models
   const checkGemini = useCallback(async () => {
@@ -641,6 +650,7 @@ export default function App() {
       setSavedProfile(profile);
       setOptions((prev) => applyProfileToOptions(profile, prev));
       if (profile.provider) {
+        selectedProviderRef.current = profile.provider;
         setSelectedProvider(profile.provider);
       }
     }
@@ -670,6 +680,7 @@ export default function App() {
 
       if (hasKnownParam) {
         const inferredProvider = detectModelProvider(modelParam || "", providerParam || profile?.provider);
+        selectedProviderRef.current = inferredProvider;
         setSelectedProvider(inferredProvider);
 
         const defaultModelForProvider =
@@ -875,7 +886,7 @@ export default function App() {
         body: JSON.stringify({
           post: activePost,
           targetLanguage: targetLang,
-          provider: options.provider,
+          provider: selectedProviderRef.current,
           model: options.model,
           ollamaBaseUrl: options.ollamaBaseUrl,
           ollamaApiKey: options.ollamaApiKey,
@@ -925,7 +936,7 @@ export default function App() {
         "Executing remote extraction & bypassing crawler defenses...",
         "Parsing DOM tree nodes & identifying core article body...",
         "Discarding headers, navigation bars, scripts, and promotional widgets...",
-        "Streaming content to Google's Gemini Flash-Lite Latest engine...",
+        `Streaming content to ${selectedProviderRef.current.toUpperCase()} AI engine...`,
         "Structuring Markdown sections, code fences, and quotes...",
         "Synthesizing SEO categories, tags, and YAML front matter...",
         "Validating Hugo static compilation formatting...",
@@ -964,12 +975,117 @@ export default function App() {
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!url.trim()) return;
+    const activeProvider = selectedProviderRef.current;
     if (options.remoteCapability !== "transcript-only" && !options.model.trim()) {
-      setError(`Please scan models or enter a custom model ID for ${selectedProvider.toUpperCase()} before generating.`);
+      setError(`Please scan models or enter a custom model ID for ${activeProvider.toUpperCase()} before generating.`);
       return;
     }
-    executeScrape(url, options);
+    executeScrape(url, { ...options, provider: activeProvider });
   };
+
+  const activeMissingFiles = useMemo(() => {
+    if (!activePost) return [];
+    const postsToCheck = bilingualEditions.length > 1 ? bilingualEditions : [activePost];
+    const missingSet = new Set<string>();
+    for (const p of postsToCheck) {
+      for (const rel of getMissingPostFiles(p, generatedFiles)) {
+        missingSet.add(rel);
+      }
+    }
+    return Array.from(missingSet);
+  }, [activePost, bilingualEditions, generatedFiles]);
+
+  const historyMissingSummary = useMemo(
+    () => getMissingPostsFromHistory(history, generatedFiles),
+    [history, generatedFiles]
+  );
+
+  const handleSaveFilesToGenerated = useCallback(async (targetPosts: HugoPost[], overwrite = false) => {
+    if (!targetPosts || targetPosts.length === 0) return;
+    setSavingFiles(true);
+    setSaveFilesFeedback(null);
+    try {
+      const normalizedPosts = targetPosts.map((p) => {
+        if (activePost && p.suggestedSlug === activePost.suggestedSlug) {
+          return {
+            ...p,
+            markdownContent: editorMarkdown || p.markdownContent,
+            hugoFullFile: editorFullFile || p.hugoFullFile,
+          };
+        }
+        return p;
+      });
+
+      const res = await fetch(apiUrl("/api/generated-files/save"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ posts: normalizedPosts, overwrite }),
+      });
+      const result = await res.json();
+      if (!res.ok || !result.success) {
+        throw new Error(result.error || "Failed to save files to /app/generated");
+      }
+
+      const resultBySlug = new Map<string, any>(
+        (result.results || []).map((r: any) => [r.suggestedSlug, r])
+      );
+
+      if (activePost) {
+        const match = resultBySlug.get(activePost.suggestedSlug);
+        if (match) {
+          setActivePost((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  savedFilePath: match.savedFilePath || prev.savedFilePath,
+                  savedTranscriptPath: match.savedTranscriptPath || prev.savedTranscriptPath,
+                  transcriptFileName: match.transcriptFileName || prev.transcriptFileName,
+                }
+              : prev
+          );
+        }
+      }
+
+      setHistory((prev) => {
+        const next = prev.map((item) => {
+          const match = resultBySlug.get(item.post.suggestedSlug);
+          if (!match) return item;
+          return {
+            ...item,
+            post: {
+              ...item.post,
+              savedFilePath: match.savedFilePath || item.post.savedFilePath,
+              savedTranscriptPath: match.savedTranscriptPath || item.post.savedTranscriptPath,
+              transcriptFileName: match.transcriptFileName || item.post.transcriptFileName,
+            },
+          };
+        });
+        try {
+          localStorage.setItem("hugo_generator_history", JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+
+      await fetchGeneratedFiles();
+
+      const savedCount = Number(result.savedCount || 0);
+      setSaveFilesFeedback({
+        type: "success",
+        message:
+          savedCount > 0
+            ? `Saved ${savedCount} file${savedCount === 1 ? "" : "s"} to /app/generated (${(result.savedFiles || []).join(", ")})`
+            : "All files are already saved in /app/generated.",
+      });
+      setTimeout(() => setSaveFilesFeedback(null), 5000);
+    } catch (err: any) {
+      setSaveFilesFeedback({
+        type: "error",
+        message: err.message || "Failed to save files to /app/generated",
+      });
+    } finally {
+      setSavingFiles(false);
+    }
+  }, [activePost, editorMarkdown, editorFullFile, fetchGeneratedFiles]);
 
   // History operations
   const handleSelectHistoryItem = (item: HistoryItem) => {
@@ -978,8 +1094,19 @@ export default function App() {
       .filter((h) => h.url === item.url && (h.post.suggestedSlug.endsWith("_fr") || h.post.suggestedSlug.endsWith("_en")))
       .map((h) => h.post);
     setBilingualEditions(matchingSiblings.length > 1 ? matchingSiblings : []);
-    setOptions(item.options);
+    const resolvedProvider = detectModelProvider(
+      item.post?.modelUsed || item.options?.model || "",
+      item.options?.provider || item.post?.providerUsed
+    );
+    selectedProviderRef.current = resolvedProvider;
+    setSelectedProvider(resolvedProvider);
+    setOptions({
+      ...item.options,
+      provider: resolvedProvider,
+    });
     setError(null);
+    setSaveFilesFeedback(null);
+    fetchGeneratedFiles();
   };
 
   const handleDeleteHistoryItem = (id: string) => {
@@ -1289,6 +1416,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        selectedProviderRef.current = "gemini";
                         setSelectedProvider("gemini");
                         setUseCustomModel(false);
                         setCustomGeminiModel("");
@@ -1297,13 +1425,13 @@ export default function App() {
                         setOptions(prev => ({
                           ...prev,
                           provider: "gemini",
-                          model: allKnownGemini.includes(prev.model) ? prev.model : "gemini-flash-lite-latest"
+                          model: prev.provider === "gemini" && allKnownGemini.includes(prev.model) ? prev.model : "gemini-flash-lite-latest"
                         }));
                         if (!geminiStatus.checked) {
                           checkGemini();
                         }
                       }}
-                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all ${
+                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                         selectedProvider === "gemini"
                           ? "bg-white text-indigo-700 shadow-xs border border-slate-200/50 font-bold"
                           : "text-slate-600 hover:text-slate-900"
@@ -1316,19 +1444,20 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        selectedProviderRef.current = "groq";
                         setSelectedProvider("groq");
                         setUseCustomModel(false);
                         setCustomGroqModel("");
                         setOptions(prev => ({
                           ...prev,
                           provider: "groq",
-                          model: groqStatus.models.includes(prev.model) ? prev.model : (groqStatus.models[0] || "")
+                          model: prev.provider === "groq" && groqStatus.models.includes(prev.model) ? prev.model : (groqStatus.models[0] || "")
                         }));
                         if (!groqStatus.checked || groqStatus.models.length === 0) {
                           checkGroq();
                         }
                       }}
-                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all ${
+                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                         selectedProvider === "groq"
                           ? "bg-white text-orange-700 shadow-xs border border-slate-200/50 font-bold"
                           : "text-slate-600 hover:text-slate-900"
@@ -1342,19 +1471,20 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        selectedProviderRef.current = "ollama";
                         setSelectedProvider("ollama");
                         setUseCustomModel(false);
                         setCustomOllamaModel("");
                         setOptions(prev => ({
                           ...prev,
                           provider: "ollama",
-                          model: ollamaStatus.models.includes(prev.model) ? prev.model : (ollamaStatus.models[0] || "")
+                          model: prev.provider === "ollama" && ollamaStatus.models.includes(prev.model) ? prev.model : (ollamaStatus.models[0] || "")
                         }));
                         if (!ollamaStatus.checked || ollamaStatus.models.length === 0) {
                           checkOllama();
                         }
                       }}
-                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all ${
+                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                         selectedProvider === "ollama"
                           ? "bg-white text-emerald-700 shadow-xs border border-slate-200/50 font-bold"
                           : "text-slate-600 hover:text-slate-900"
@@ -1368,19 +1498,20 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        selectedProviderRef.current = "litellm";
                         setSelectedProvider("litellm");
                         setUseCustomModel(false);
                         setCustomLiteLLMModel("");
                         setOptions(prev => ({
                           ...prev,
                           provider: "litellm",
-                          model: litellmStatus.models.includes(prev.model) ? prev.model : (litellmStatus.models[0] || "")
+                          model: prev.provider === "litellm" && litellmStatus.models.includes(prev.model) ? prev.model : (litellmStatus.models[0] || "")
                         }));
                         if (!litellmStatus.checked || litellmStatus.models.length === 0) {
                           checkLiteLLM();
                         }
                       }}
-                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all ${
+                      className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                         selectedProvider === "litellm"
                           ? "bg-white text-sky-700 shadow-xs border border-slate-200/50 font-bold"
                           : "text-slate-600 hover:text-slate-900"
@@ -1464,6 +1595,7 @@ export default function App() {
 
                     {selectedProvider === "gemini" && (
                       <select
+                        key="select-gemini"
                         id="model-select"
                         value={useCustomModel ? "__custom__" : options.model}
                         onChange={(e) => {
@@ -1471,9 +1603,10 @@ export default function App() {
                             setUseCustomModel(true);
                             setCustomGeminiModel(options.model || "");
                           } else {
+                            const nextModel = e.target.value;
                             setUseCustomModel(false);
                             setCustomGeminiModel("");
-                            setOptions({ ...options, model: e.target.value });
+                            setOptions(prev => ({ ...prev, provider: "gemini", model: nextModel }));
                           }
                         }}
                         disabled={loading}
@@ -1513,6 +1646,7 @@ export default function App() {
 
                     {selectedProvider === "groq" && (
                       <select
+                        key="select-groq"
                         id="model-select"
                         value={useCustomModel ? "__custom__" : (groqStatus.models.includes(options.model) || options.model ? options.model : "")}
                         onChange={(e) => {
@@ -1520,9 +1654,10 @@ export default function App() {
                             setUseCustomModel(true);
                             setCustomGroqModel(options.model || "");
                           } else {
+                            const nextModel = e.target.value;
                             setUseCustomModel(false);
                             setCustomGroqModel("");
-                            setOptions({ ...options, model: e.target.value });
+                            setOptions(prev => ({ ...prev, provider: "groq", model: nextModel }));
                           }
                         }}
                         disabled={loading}
@@ -1555,6 +1690,7 @@ export default function App() {
 
                     {selectedProvider === "ollama" && (
                       <select
+                        key="select-ollama"
                         id="model-select"
                         value={useCustomModel ? "__custom__" : (ollamaStatus.models.includes(options.model) || options.model ? options.model : "")}
                         onChange={(e) => {
@@ -1562,9 +1698,10 @@ export default function App() {
                             setUseCustomModel(true);
                             setCustomOllamaModel(options.model || "");
                           } else {
+                            const nextModel = e.target.value;
                             setUseCustomModel(false);
                             setCustomOllamaModel("");
-                            setOptions({ ...options, model: e.target.value });
+                            setOptions(prev => ({ ...prev, provider: "ollama", model: nextModel }));
                           }
                         }}
                         disabled={loading}
@@ -1597,6 +1734,7 @@ export default function App() {
 
                     {selectedProvider === "litellm" && (
                       <select
+                        key="select-litellm"
                         id="model-select"
                         value={useCustomModel ? "__custom__" : (litellmStatus.models.includes(options.model) || options.model ? options.model : "")}
                         onChange={(e) => {
@@ -1604,9 +1742,10 @@ export default function App() {
                             setUseCustomModel(true);
                             setCustomLiteLLMModel(options.model || "");
                           } else {
+                            const nextModel = e.target.value;
                             setUseCustomModel(false);
                             setCustomLiteLLMModel("");
-                            setOptions({ ...options, model: e.target.value });
+                            setOptions(prev => ({ ...prev, provider: "litellm", model: nextModel }));
                           }
                         }}
                         disabled={loading}
@@ -1639,23 +1778,55 @@ export default function App() {
                   </div>
 
                   {/* Remote Scraper Engine Selector */}
-                  <div className="space-y-1">
-                    <label htmlFor="remote-select" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1">
+                  <div className="space-y-1 relative group/scraper">
+                    <label
+                      htmlFor="remote-select"
+                      className="text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1 cursor-help w-fit"
+                      title="Hover to see details for all Scraper Engine options"
+                    >
                       <Globe size={11} className="text-indigo-600" />
                       <span>Scraper Engine</span>
+                      <HelpCircle size={11} className="text-slate-400 group-hover/scraper:text-indigo-600 transition-colors" />
                     </label>
                     <select
                       id="remote-select"
                       value={options.remoteCapability}
-                      onChange={(e) => setOptions({ ...options, remoteCapability: e.target.value })}
+                      onChange={(e) => setOptions(prev => ({ ...prev, remoteCapability: e.target.value }))}
                       disabled={loading}
                       className="w-full text-xs py-2 px-2.5 rounded-xl border border-slate-200 bg-white font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-slate-800"
                     >
                       <option value="google-free">🌐 Smart Direct + Fallback Proxy</option>
                       <option value="reader-proxy">🛡️ Remote Reader Proxy (Jina AI)</option>
                       <option value="direct">⚡ Strict Direct DOM Scraping</option>
-                      <option value="transcript-only">📝 Transcript Only (No AI Rewrite)</option>
+                      <option value="transcript-only">📝 Transcript / Scrapping (No AI Rewrite)</option>
                     </select>
+
+                    {/* Mouseover explanation popover for all Scraper Engine select options */}
+                    <div
+                      role="tooltip"
+                      className="pointer-events-none opacity-0 invisible group-hover/scraper:opacity-100 group-hover/scraper:visible transition-all duration-150 absolute left-0 bottom-full mb-2 w-80 sm:w-96 max-w-[calc(100vw-2.5rem)] z-50 rounded-xl border border-slate-700/80 bg-slate-900 text-slate-100 p-3.5 shadow-xl text-[11px] leading-relaxed space-y-2"
+                    >
+                      <div className="font-bold text-indigo-300 uppercase tracking-wider text-[10px] border-b border-slate-700/70 pb-1.5 flex items-center justify-between">
+                        <span>Scraper Engine Options Explained</span>
+                        <span className="text-[9px] font-mono text-slate-400">Medium bypass built-in</span>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-white">🌐 Smart Direct + Fallback Proxy</div>
+                        <p className="text-slate-300">Fetches HTML directly first, falls back to remote reader proxy if blocked, and automatically bypasses Medium paywalls.</p>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-white">🛡️ Remote Reader Proxy (Jina AI)</div>
+                        <p className="text-slate-300">Routes extraction through Jina AI Reader (with Medium paywall mirror fallback) for JS-heavy or Cloudflare-protected sites.</p>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-white">⚡ Strict Direct DOM Scraping</div>
+                        <p className="text-slate-300">Parses the page DOM locally via Cheerio while still engaging Medium paywall bypass mirrors if a member gate is detected.</p>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-white">📝 Transcript / Scrapping (No AI Rewrite)</div>
+                        <p className="text-slate-300">Saves the raw scraped article content or video transcript directly into <code className="font-mono text-indigo-300">.md</code> and <code className="font-mono text-indigo-300">._ts</code> files without AI rewriting.</p>
+                      </div>
+                    </div>
                   </div>
 
                   {/* Language Selector */}
@@ -1748,7 +1919,7 @@ export default function App() {
                           <input
                             type="text"
                             value={options.ollamaBaseUrl || "http://localhost:11434"}
-                            onChange={(e) => setOptions({ ...options, ollamaBaseUrl: e.target.value })}
+                            onChange={(e) => setOptions(prev => ({ ...prev, ollamaBaseUrl: e.target.value }))}
                             placeholder="http://localhost:11434"
                             className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-white font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                           />
@@ -1769,7 +1940,7 @@ export default function App() {
                         <input
                           type={showOllamaKey ? "text" : "password"}
                           value={options.ollamaApiKey || ""}
-                          onChange={(e) => setOptions({ ...options, ollamaApiKey: e.target.value })}
+                          onChange={(e) => setOptions(prev => ({ ...prev, ollamaApiKey: e.target.value }))}
                           placeholder="Ollama API Key (Optional for proxies/tunnels)"
                           className="w-full text-xs pl-2.5 pr-8 py-1.5 rounded-lg border border-emerald-200 bg-white font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                         />
@@ -1792,8 +1963,9 @@ export default function App() {
                           type="text"
                           value={customOllamaModel}
                           onChange={(e) => {
-                            setCustomOllamaModel(e.target.value);
-                            setOptions({ ...options, model: e.target.value });
+                            const val = e.target.value;
+                            setCustomOllamaModel(val);
+                            setOptions(prev => ({ ...prev, provider: "ollama", model: val }));
                           }}
                           placeholder="e.g. codellama:7b, deepseek-r1:14b, llama3.2:1b"
                           className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-white font-mono text-slate-800 focus:outline-none"
@@ -1846,7 +2018,7 @@ export default function App() {
                           <input
                             type="text"
                             value={options.litellmBaseUrl ?? ""}
-                            onChange={(e) => setOptions({ ...options, litellmBaseUrl: e.target.value })}
+                            onChange={(e) => setOptions(prev => ({ ...prev, litellmBaseUrl: e.target.value }))}
                             placeholder={litellmStatus.serverEndpoint || DEFAULT_LITELLM_BASE_URL}
                             className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-sky-200 bg-white font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-500"
                           />
@@ -1866,7 +2038,7 @@ export default function App() {
                         <input
                           type={showLiteLLMKey ? "text" : "password"}
                           value={options.litellmApiKey || ""}
-                          onChange={(e) => setOptions({ ...options, litellmApiKey: e.target.value })}
+                          onChange={(e) => setOptions(prev => ({ ...prev, litellmApiKey: e.target.value }))}
                           placeholder={
                             litellmStatus.hasServerKey
                               ? "Using server LITELLM_API_KEY (optional override)"
@@ -1907,8 +2079,9 @@ export default function App() {
                           type="text"
                           value={customLiteLLMModel}
                           onChange={(e) => {
-                            setCustomLiteLLMModel(e.target.value);
-                            setOptions({ ...options, model: e.target.value });
+                            const val = e.target.value;
+                            setCustomLiteLLMModel(val);
+                            setOptions(prev => ({ ...prev, provider: "litellm", model: val }));
                           }}
                           placeholder="e.g. anthropic/claude-3-7-sonnet, openai/gpt-4o, mistral/mistral-large"
                           className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-sky-200 bg-white font-mono text-slate-800 focus:outline-none"
@@ -1957,7 +2130,7 @@ export default function App() {
                         <input
                           type={showGroqKey ? "text" : "password"}
                           value={options.groqApiKey || ""}
-                          onChange={(e) => setOptions({ ...options, groqApiKey: e.target.value })}
+                          onChange={(e) => setOptions(prev => ({ ...prev, groqApiKey: e.target.value }))}
                           placeholder={groqStatus.hasServerKey ? "Using server GROQ_API_KEY (optional override)" : "Paste Groq API Key (gsk_...)"}
                           className="w-full text-xs pl-2.5 pr-8 py-1.5 rounded-lg border border-orange-200 bg-white font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-orange-500"
                         />
@@ -1989,8 +2162,9 @@ export default function App() {
                           type="text"
                           value={customGroqModel}
                           onChange={(e) => {
-                            setCustomGroqModel(e.target.value);
-                            setOptions({ ...options, model: e.target.value });
+                            const val = e.target.value;
+                            setCustomGroqModel(val);
+                            setOptions(prev => ({ ...prev, provider: "groq", model: val }));
                           }}
                           placeholder="e.g. llama-3.3-70b-versatile, llama-3.1-8b-instant"
                           className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-orange-200 bg-white font-mono text-slate-800 focus:outline-none"
@@ -2060,8 +2234,9 @@ export default function App() {
                           type="text"
                           value={customGeminiModel}
                           onChange={(e) => {
-                            setCustomGeminiModel(e.target.value);
-                            setOptions({ ...options, model: e.target.value });
+                            const val = e.target.value;
+                            setCustomGeminiModel(val);
+                            setOptions(prev => ({ ...prev, provider: "gemini", model: val }));
                           }}
                           placeholder="e.g. gemini-flash-lite-latest, gemini-4-hydrogen"
                           className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white font-mono text-slate-800 focus:outline-none"
@@ -2327,7 +2502,7 @@ export default function App() {
                 {/* Scrape Action trigger */}
                 {options.remoteCapability === "transcript-only" && (
                   <p className="text-[11px] font-medium text-indigo-800 bg-indigo-50 border border-indigo-200/70 rounded-lg px-3 py-1.5">
-                    <strong>Transcript Only mode:</strong> Extracts the raw transcript directly into <code className="font-mono">.md</code> and <code className="font-mono">._ts</code> without AI rewriting.
+                    <strong>Transcript / Scrapping mode:</strong> Extracts the raw transcript or scraped content directly into <code className="font-mono">.md</code> and <code className="font-mono">._ts</code> without AI rewriting.
                   </p>
                 )}
                 {options.remoteCapability !== "transcript-only" && selectedProvider !== "gemini" && !options.model.trim() && (
@@ -2393,7 +2568,7 @@ export default function App() {
                     <HelpCircle size={15} className="text-slate-400 shrink-0" />
                     <p className="text-[11px] text-slate-400 leading-normal">
                       {options.remoteCapability === "transcript-only"
-                        ? "Extracting raw transcript / content directly (Transcript Only mode, no AI rewrite)."
+                        ? "Extracting raw transcript / scraped content directly (Transcript / Scrapping mode, no AI rewrite)."
                         : `Extracting core content via ${options.remoteCapability === "reader-proxy" ? "Remote Reader Proxy" : "Direct Cheerio scraper"} and structuring with AI.`}
                     </p>
                   </div>
@@ -2444,6 +2619,18 @@ export default function App() {
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
+                  {historyMissingSummary.totalMissingFiles > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleSaveFilesToGenerated(historyMissingSummary.posts, false)}
+                      disabled={savingFiles}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                      title={`Save ${historyMissingSummary.totalMissingFiles} missing file(s) from Recently Converted history to /app/generated`}
+                    >
+                      <Save size={11} />
+                      <span>Save Missing ({historyMissingSummary.totalMissingFiles})</span>
+                    </button>
+                  )}
                   <span className="text-[11px] font-semibold text-slate-500">
                     {generatedFiles.length} {generatedFiles.length === 1 ? "file" : "files"}
                   </span>
@@ -2577,95 +2764,100 @@ export default function App() {
                   )}
 
                   {/* Generated Post Header Metadata details */}
-                  <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-4">
-                    <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
-                      <div className="space-y-1.5 flex-1 min-w-0">
+                  <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-5">
+                    <div className="flex flex-col gap-4 border-b border-slate-100 pb-5">
+                      <div className="space-y-3 w-full min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           {activePost.isYouTube && (
-                            <span className="text-[10px] font-mono text-red-700 font-bold bg-red-50 border border-red-200 px-2 py-0.5 rounded flex items-center gap-1">
-                              <Youtube size={12} className="fill-red-600 text-red-600" />
+                            <span className="text-[11px] font-mono text-red-700 font-bold bg-red-50 border border-red-200 px-2.5 py-1 rounded-md flex items-center gap-1.5">
+                              <Youtube size={12} className="fill-red-600 text-red-600 shrink-0" />
                               <span>YouTube Video</span>
                             </span>
                           )}
                           {activePost.isInstagram && (
-                            <span className="text-[10px] font-mono text-pink-700 font-bold bg-pink-50 border border-pink-200 px-2 py-0.5 rounded flex items-center gap-1">
-                              <Instagram size={12} className="text-pink-600" />
+                            <span className="text-[11px] font-mono text-pink-700 font-bold bg-pink-50 border border-pink-200 px-2.5 py-1 rounded-md flex items-center gap-1.5">
+                              <Instagram size={12} className="text-pink-600 shrink-0" />
                               <span>Instagram Reel</span>
                             </span>
                           )}
                           {activePost.isTikTok && (
-                            <span className="text-[10px] font-mono text-cyan-800 font-bold bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded flex items-center gap-1">
-                              <Video size={12} className="text-cyan-600" />
+                            <span className="text-[11px] font-mono text-cyan-800 font-bold bg-cyan-50 border border-cyan-200 px-2.5 py-1 rounded-md flex items-center gap-1.5">
+                              <Video size={12} className="text-cyan-600 shrink-0" />
                               <span>TikTok Video</span>
                             </span>
                           )}
-                          <span className="text-[10px] font-mono text-indigo-700 font-bold bg-indigo-50 px-2 py-0.5 rounded uppercase tracking-wide">
+                          <span className="text-[11px] font-mono text-indigo-700 font-bold bg-indigo-50 border border-indigo-200/60 px-2.5 py-1 rounded-md uppercase tracking-wide">
                             {options.tone} style
                           </span>
-                          {activePost.modelUsed && (
-                            <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded flex items-center gap-1 border border-slate-200 bg-slate-50 text-slate-800">
-                              {activePost.modelUsed === "transcript-only" ? (
-                                <>
-                                  <FileText size={10} className="text-indigo-600" />
-                                  <span className="text-indigo-900 font-semibold">Transcript Only</span>
-                                </>
-                              ) : options.provider === "litellm" ? (
-                                <>
-                                  <Network size={10} className="text-sky-600" />
-                                  <span className="text-sky-900 font-semibold">LiteLLM: {activePost.modelUsed}</span>
-                                </>
-                              ) : options.provider === "groq" ? (
-                                <>
-                                  <Zap size={10} className="text-orange-500 fill-orange-500" />
-                                  <span className="text-orange-900 font-semibold">Groq: {activePost.modelUsed}</span>
-                                </>
-                              ) : options.provider === "ollama" ? (
-                                <>
-                                  <Server size={10} className="text-emerald-600" />
-                                  <span className="text-emerald-900 font-semibold">Ollama: {activePost.modelUsed}</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Sparkles size={10} className="text-indigo-600" />
-                                  <span className="text-indigo-900 font-semibold">Gemini: {activePost.modelUsed}</span>
-                                </>
-                              )}
-                            </span>
-                          )}
+                          {activePost.modelUsed && (() => {
+                            const postProvider = activePost.providerUsed || options.provider || selectedProvider;
+                            return (
+                              <span className="text-[11px] font-mono font-bold px-2.5 py-1 rounded-md flex items-center gap-1.5 border border-slate-200 bg-slate-50 text-slate-800">
+                                {activePost.modelUsed === "transcript-only" ? (
+                                  <>
+                                    <FileText size={11} className="text-indigo-600 shrink-0" />
+                                    <span className="text-indigo-900 font-semibold">Transcript / Scrapping</span>
+                                  </>
+                                ) : postProvider === "litellm" ? (
+                                  <>
+                                    <Network size={11} className="text-sky-600 shrink-0" />
+                                    <span className="text-sky-900 font-semibold">LiteLLM: {activePost.modelUsed}</span>
+                                  </>
+                                ) : postProvider === "groq" ? (
+                                  <>
+                                    <Zap size={11} className="text-orange-500 fill-orange-500 shrink-0" />
+                                    <span className="text-orange-900 font-semibold">Groq: {activePost.modelUsed}</span>
+                                  </>
+                                ) : postProvider === "ollama" ? (
+                                  <>
+                                    <Server size={11} className="text-emerald-600 shrink-0" />
+                                    <span className="text-emerald-900 font-semibold">Ollama: {activePost.modelUsed}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles size={11} className="text-indigo-600 shrink-0" />
+                                    <span className="text-indigo-900 font-semibold">Gemini: {activePost.modelUsed}</span>
+                                  </>
+                                )}
+                              </span>
+                            );
+                          })()}
+                          <span className="text-[11px] font-mono text-indigo-700 font-bold bg-indigo-50 border border-indigo-200/60 px-2.5 py-1 rounded-md flex items-center gap-1.5">
+                            <Clock size={11} className="text-indigo-600 shrink-0" />
+                            <span>{postReadingTime.text} ({postReadingTime.words} words)</span>
+                          </span>
+                          <span className="text-[11px] text-slate-500 font-medium font-mono bg-slate-100/80 px-2.5 py-1 rounded-md">
+                            /{activePost.suggestedSlug}
+                          </span>
                           {activePost.savedFilePath && (
                             <a
                               href={apiUrl(`/api/generated-files/download?file=${encodeURIComponent(`${activePost.suggestedSlug || "hugo-post"}.md`)}`)}
                               download={`${activePost.suggestedSlug || "hugo-post"}.md`}
-                              className="text-[10px] font-mono text-blue-700 hover:text-blue-900 font-bold bg-blue-50 hover:bg-blue-100 border border-blue-200/60 px-2 py-0.5 rounded flex items-center gap-1 transition-colors"
-                              title="Download saved Markdown page from /app/generated"
+                              className="text-[11px] font-mono text-blue-700 hover:text-blue-900 font-bold bg-blue-50 hover:bg-blue-100 border border-blue-200/60 px-2.5 py-1 rounded-md flex items-center gap-1.5 transition-colors max-w-full"
+                              title={`Download ${activePost.savedFilePath}`}
                             >
-                              <Download size={10} />
-                              <span>💾 {activePost.savedFilePath}</span>
+                              <Download size={11} className="shrink-0" />
+                              <span className="truncate max-w-[260px]">💾 {activePost.savedFilePath}</span>
                             </a>
                           )}
                           {(activePost.savedTranscriptPath || activePost.transcriptFileName) && (
                             <a
                               href={apiUrl(`/api/generated-files/download?file=${encodeURIComponent(activePost.transcriptFileName || `${activePost.suggestedSlug || "hugo-post"}._ts`)}`)}
                               download={activePost.transcriptFileName || `${activePost.suggestedSlug || "hugo-post"}._ts`}
-                              className="text-[10px] font-mono text-amber-800 hover:text-amber-950 font-bold bg-amber-50 hover:bg-amber-100 border border-amber-200/80 px-2 py-0.5 rounded flex items-center gap-1 transition-colors"
-                              title="Download companion transcript (._ts) from /app/generated"
+                              className="text-[11px] font-mono text-amber-800 hover:text-amber-950 font-bold bg-amber-50 hover:bg-amber-100 border border-amber-200/80 px-2.5 py-1 rounded-md flex items-center gap-1.5 transition-colors max-w-full"
+                              title={`Download ${activePost.savedTranscriptPath || `/app/generated/${activePost.transcriptFileName}`}`}
                             >
-                              <Download size={10} />
-                              <span>📄 {activePost.savedTranscriptPath || `/app/generated/${activePost.transcriptFileName}`}</span>
+                              <Download size={11} className="shrink-0" />
+                              <span className="truncate max-w-[260px]">📄 {activePost.savedTranscriptPath || `/app/generated/${activePost.transcriptFileName}`}</span>
                             </a>
                           )}
-                          <span className="text-[10px] font-mono text-indigo-700 font-bold bg-indigo-50 border border-indigo-200/60 px-2 py-0.5 rounded flex items-center gap-1">
-                            <Clock size={11} className="text-indigo-600" />
-                            <span>{postReadingTime.text} ({postReadingTime.words} words)</span>
-                          </span>
-                          <span className="text-[10px] text-slate-400 font-medium font-mono">
-                            Slug: /{activePost.suggestedSlug}
-                          </span>
                         </div>
-                        <h2 className="text-lg font-bold text-slate-900 leading-tight">
+
+                        <h2 className="text-xl font-bold text-slate-900 leading-snug">
                           {activePost.title}
                         </h2>
-                        <div className="flex items-center gap-1.5 flex-wrap">
+
+                        <div className="flex items-center gap-2 flex-wrap pt-0.5">
                           <span className="text-xs text-slate-500 font-semibold">
                             {activePost.isYouTube ? "YouTube Channel / Source:" : activePost.isInstagram ? "Instagram Creator:" : activePost.isTikTok ? "TikTok Creator:" : "Originally scraped from:"}
                           </span>
@@ -2673,23 +2865,23 @@ export default function App() {
                             href={activePost.originalUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="text-xs text-indigo-600 hover:text-indigo-800 font-medium inline-flex items-center gap-1 hover:underline"
+                            className="text-xs text-indigo-600 hover:text-indigo-800 font-medium inline-flex items-center gap-1.5 hover:underline min-w-0 max-w-full"
                           >
-                            <span className="truncate max-w-[240px]">{activePost.originalUrl}</span>
-                            <ExternalLink size={10} />
+                            <span className="truncate max-w-md">{activePost.originalUrl}</span>
+                            <ExternalLink size={11} className="shrink-0" />
                           </a>
                         </div>
 
                         {/* YouTube Video Banner Card */}
                         {activePost.isYouTube && activePost.youtubeThumbnail && (
-                          <div className="mt-3 p-3 bg-red-50/50 rounded-xl border border-red-100 flex items-center gap-3">
+                          <div className="mt-3 p-3.5 bg-red-50/50 rounded-xl border border-red-100 flex items-center gap-3.5">
                             <img
                               src={activePost.youtubeThumbnail}
                               alt={activePost.title}
                               referrerPolicy="no-referrer"
-                              className="w-20 h-14 object-cover rounded-lg shadow-2xs border border-red-200"
+                              className="w-24 h-14 object-cover rounded-lg shadow-2xs border border-red-200 shrink-0"
                             />
-                            <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex-1 min-w-0 space-y-1">
                               <span className="text-[10px] uppercase font-bold text-red-600 tracking-wider">Video Presenter / Creator</span>
                               <p className="text-xs font-bold text-slate-900 truncate">{activePost.author}</p>
                               <a
@@ -2707,20 +2899,20 @@ export default function App() {
 
                         {/* Instagram Reel Banner Card */}
                         {activePost.isInstagram && (
-                          <div className="mt-3 p-3 bg-pink-50/50 rounded-xl border border-pink-200/80 flex items-center gap-3">
+                          <div className="mt-3 p-3.5 bg-pink-50/50 rounded-xl border border-pink-200/80 flex items-center gap-3.5">
                             {activePost.instagramThumbnail ? (
                               <img
                                 src={activePost.instagramThumbnail}
                                 alt={activePost.title}
                                 referrerPolicy="no-referrer"
-                                className="w-14 h-16 object-cover rounded-lg shadow-2xs border border-pink-200"
+                                className="w-14 h-16 object-cover rounded-lg shadow-2xs border border-pink-200 shrink-0"
                               />
                             ) : (
-                              <div className="w-12 h-12 bg-gradient-to-tr from-yellow-400 via-pink-500 to-purple-600 rounded-xl flex items-center justify-center text-white shadow-sm">
+                              <div className="w-12 h-12 bg-gradient-to-tr from-yellow-400 via-pink-500 to-purple-600 rounded-xl flex items-center justify-center text-white shadow-sm shrink-0">
                                 <Instagram size={24} />
                               </div>
                             )}
-                            <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex-1 min-w-0 space-y-1">
                               <span className="text-[10px] uppercase font-bold text-pink-600 tracking-wider">Instagram Reel / Video</span>
                               <p className="text-xs font-bold text-slate-900 truncate">{activePost.author || "Instagram Creator"}</p>
                               <a
@@ -2738,11 +2930,11 @@ export default function App() {
 
                         {/* TikTok Video Banner Card */}
                         {activePost.isTikTok && (
-                          <div className="mt-3 p-3 bg-cyan-50/50 rounded-xl border border-cyan-200/80 flex items-center gap-3">
-                            <div className="w-12 h-12 bg-slate-950 text-cyan-400 border border-slate-800 rounded-xl flex items-center justify-center shadow-sm">
+                          <div className="mt-3 p-3.5 bg-cyan-50/50 rounded-xl border border-cyan-200/80 flex items-center gap-3.5">
+                            <div className="w-12 h-12 bg-slate-950 text-cyan-400 border border-slate-800 rounded-xl flex items-center justify-center shadow-sm shrink-0">
                               <Music size={22} className="text-cyan-400" />
                             </div>
-                            <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex-1 min-w-0 space-y-1">
                               <span className="text-[10px] uppercase font-bold text-cyan-700 tracking-wider">TikTok Short Video</span>
                               <p className="text-xs font-bold text-slate-900 truncate">@{activePost.tiktokUsername || activePost.author || "creator"}</p>
                               <a
@@ -2759,8 +2951,42 @@ export default function App() {
                         )}
                       </div>
 
-                      {/* Download & Copy controls */}
-                      <div className="flex items-center gap-2">
+                      {/* Download, Save & Copy controls */}
+                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSaveFilesToGenerated(
+                              bilingualEditions.length > 1 ? bilingualEditions : [activePost],
+                              activeMissingFiles.length === 0
+                            )
+                          }
+                          disabled={savingFiles}
+                          className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all cursor-pointer disabled:opacity-60 ${
+                            activeMissingFiles.length > 0
+                              ? "bg-emerald-600 hover:bg-emerald-700 text-white"
+                              : "bg-white hover:bg-slate-100 text-slate-700 border border-slate-200"
+                          }`}
+                          title={
+                            activeMissingFiles.length > 0
+                              ? `Save missing files to /app/generated: ${activeMissingFiles.join(", ")}`
+                              : "Save / update post files (.md, ._ts, OG .svg) in /app/generated"
+                          }
+                        >
+                          {savingFiles ? (
+                            <RefreshCw size={14} className="animate-spin" />
+                          ) : (
+                            <Save size={14} />
+                          )}
+                          <span>
+                            {savingFiles
+                              ? "Saving..."
+                              : activeMissingFiles.length > 0
+                              ? `Save Files (${activeMissingFiles.length} missing)`
+                              : "Save Files"}
+                          </span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => handleCopyText(editorFullFile, "full")}
@@ -2808,6 +3034,46 @@ export default function App() {
                         )}
                       </div>
                     </div>
+
+                    {activeMissingFiles.length > 0 && (
+                      <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="text-amber-900">
+                          <span className="font-bold">Missing in /app/generated:</span>{" "}
+                          <span className="font-mono text-[11px]">{activeMissingFiles.join(", ")}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSaveFilesToGenerated(
+                              bilingualEditions.length > 1 ? bilingualEditions : [activePost],
+                              false
+                            )
+                          }
+                          disabled={savingFiles}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        >
+                          <Save size={12} />
+                          <span>Save Files to /app/generated</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {saveFilesFeedback && (
+                      <div
+                        className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                          saveFilesFeedback.type === "success"
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                            : "bg-rose-50 border-rose-200 text-rose-900"
+                        }`}
+                      >
+                        {saveFilesFeedback.type === "success" ? (
+                          <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                        ) : (
+                          <AlertCircle size={14} className="text-rose-600 shrink-0" />
+                        )}
+                        <span className="font-medium break-all">{saveFilesFeedback.message}</span>
+                      </div>
+                    )}
 
                     <div className="space-y-2">
                       <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
@@ -3361,7 +3627,7 @@ export default function App() {
         onClose={() => setShowAutomationModal(false)}
         currentUrl={url || (activePost ? activePost.originalUrl : "")}
         currentModel={options.model}
-        currentProvider={options.provider || selectedProvider}
+        currentProvider={selectedProvider}
         includeTranscript={Boolean(options.includeTranscript)}
       />
 
